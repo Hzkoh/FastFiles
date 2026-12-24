@@ -102,11 +102,21 @@ fn item_input(
     let entry = tab.folder.entry(id);
     let is_dir = entry.is_dir();
     response.widget_info(|| {
-        let selected = tab.selected == Some(id);
+        let selected = tab.is_selected(id);
         egui::WidgetInfo::selected(egui::Role::Button, true, selected, &entry.name)
     });
-    if response.clicked() || response.secondary_clicked() {
-        tab.selected = Some(id);
+    if response.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        if modifiers.shift {
+            tab.select_to(id);
+        } else if modifiers.command {
+            tab.toggle(id);
+        } else {
+            tab.select_only(id);
+        }
+    }
+    if response.secondary_clicked() && !tab.is_selected(id) {
+        tab.select_only(id);
     }
     if response.double_clicked() {
         actions.push(Action::Open(id));
@@ -182,7 +192,8 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut 
         ui.set_height(tab.order.len() as f32 * ROW);
         let row_rect =
             |i: usize| Rect::from_min_size(pos2(left, top + i as f32 * ROW), vec2(width, ROW));
-        scroll_to_selected(ui, tab, row_rect);
+        clear_on_click(ui, tab);
+        scroll_to_cursor(ui, tab, row_rect);
 
         tab.columns = 1;
         tab.page = ((view.height() / ROW) as usize).max(1);
@@ -197,10 +208,19 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut 
     });
 }
 
-fn scroll_to_selected(ui: &Ui, tab: &mut Tab, rect_of: impl Fn(usize) -> Rect) {
-    if std::mem::take(&mut tab.scroll_to_selected)
-        && let Some(selected) = tab.selected
-        && let Some(i) = tab.order.iter().position(|&id| id == selected)
+/// A click next to the items selects nothing. Call before drawing the items, so
+/// that they are in front.
+fn clear_on_click(ui: &Ui, tab: &mut Tab) {
+    let response = ui.interact(ui.clip_rect(), Id::unique(("empty space", tab.id)), Sense::click());
+    if response.clicked() {
+        tab.select_nothing();
+    }
+}
+
+fn scroll_to_cursor(ui: &Ui, tab: &mut Tab, rect_of: impl Fn(usize) -> Rect) {
+    if std::mem::take(&mut tab.scroll_to_cursor)
+        && let Some(cursor) = tab.cursor
+        && let Some(i) = tab.order.iter().position(|&id| id == cursor)
     {
         ui.scroll_to_rect_animation(rect_of(i), None, egui::style::ScrollAnimation::none());
     }
@@ -248,7 +268,7 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
 fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hovered: bool) {
     let folder = &tab.folder;
     let entry = folder.entry(id);
-    theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), tab.selected == Some(id), hovered);
+    theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), tab.is_selected(id), hovered);
     let y = rect.center().y;
     let left = columns.name.0 + PAD;
     icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id);
@@ -283,7 +303,7 @@ fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId) {
     } else if winfs::server_of(&folder.path).is_some() && !winfs::is_wsl(&folder.path) {
         Icon::FolderNetwork
     } else {
-        icons::folder(ui, &folder.path.join(&entry.name))
+        icons::folder(ui, &folder.path_of(entry))
     };
     icons::paint(ui, rect, icon, if entry.is_hidden() { 0.6 } else { 1.0 });
 }
@@ -297,7 +317,7 @@ fn wants_thumbnail(entry: &Entry) -> bool {
 fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs) {
     let file = folder.thumbnail_file(id);
     let texture = wants_thumbnail(file)
-        .then(|| thumbs.get((folder.path.join(&file.name), file.modified)))
+        .then(|| thumbs.get((folder.path_of(file), file.modified)))
         .flatten();
     let Some(texture) = texture else {
         let side = rect.width().min(rect.height());
@@ -315,6 +335,39 @@ fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs
     let area = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     ui.painter().image(texture.id(), area, uv, Color32::WHITE);
+}
+
+/// Grid lines below one heading. Without groups there is one without a heading.
+struct Section {
+    /// Items `start..end`.
+    start: usize,
+    end: usize,
+    /// Of the heading.
+    top: f32,
+    title: Option<usize>,
+}
+
+const HEADING: f32 = 40.0;
+
+fn sections(tab: &Tab, columns: usize, line: f32) -> (Vec<Section>, f32) {
+    let starts: Vec<usize> = if tab.groups.is_empty() { vec![0] } else { tab.groups.iter().map(|g| g.start).collect() };
+    let mut top = 0.0;
+    let list = (0..starts.len())
+        .map(|i| {
+            let (start, end) = (starts[i], starts.get(i + 1).copied().unwrap_or(tab.order.len()));
+            let title = (!tab.groups.is_empty()).then_some(i);
+            let section = Section { start, end, top, title };
+            top += (end - start).div_ceil(columns) as f32 * line + section.heading();
+            section
+        })
+        .collect();
+    (list, top)
+}
+
+impl Section {
+    fn heading(&self) -> f32 {
+        if self.title.is_some() { HEADING } else { 0.0 }
+    }
 }
 
 pub fn grid(
@@ -339,24 +392,39 @@ pub fn grid(
     area.show_viewport(ui, |ui, view| {
         let (top, left) = (ui.max_rect().top(), ui.max_rect().left() + GAP);
         let columns = (((ui.available_width() - GAP) / cell.x) as usize).max(1);
-        let rows = tab.order.len().div_ceil(columns);
-        ui.set_height(rows as f32 * cell.y);
+        let (sections, height) = sections(tab, columns, cell.y);
+        ui.set_height(height);
         let tile_rect = |i: usize| {
-            let (row, column) = (i / columns, i % columns);
-            let min = pos2(left + column as f32 * cell.x, top + row as f32 * cell.y);
-            Rect::from_min_size(min, cell - vec2(GAP, 2.0))
+            let section = &sections[sections.partition_point(|s| s.start <= i).max(1) - 1];
+            let (row, column) = ((i - section.start) / columns, (i - section.start) % columns);
+            let y = top + section.top + section.heading() + row as f32 * cell.y;
+            Rect::from_min_size(pos2(left + column as f32 * cell.x, y), cell - vec2(GAP, 2.0))
         };
-        scroll_to_selected(ui, tab, tile_rect);
+        clear_on_click(ui, tab);
+        scroll_to_cursor(ui, tab, tile_rect);
 
         tab.columns = columns;
         tab.page = ((view.height() / cell.y) as usize).max(1) * columns;
-        let last = ((view.bottom() / cell.y).ceil() as usize * columns).min(tab.order.len());
-        let first = ((view.top() / cell.y) as usize * columns).min(last);
-        for i in first..last {
+        let mut visible = Vec::new();
+        for section in &sections {
+            let lines_top = section.top + section.heading();
+            let line_at = |y: f32| ((y - lines_top) / cell.y).max(0.0);
+            let last = section.start + (line_at(view.bottom()).ceil() as usize * columns);
+            let last = last.min(section.end);
+            let first = (section.start + line_at(view.top()) as usize * columns).min(last);
+            visible.extend(first..last);
+            if let Some(title) = section.title
+                && section.top < view.bottom()
+                && lines_top > view.top()
+            {
+                heading(ui, pos2(left + 4.0, top + section.top + HEADING / 2.0 + 2.0), &tab.groups[title].title, section.end - section.start);
+            }
+        }
+        for i in visible {
             let id = tab.order[i];
             let rect = tile_rect(i);
             let response = item_input(ui, rect, tab, id, pinned, actions);
-            theme::row_background(ui, rect, tab.selected == Some(id), response.hovered());
+            theme::row_background(ui, rect, tab.is_selected(id), response.hovered());
             let image = Rect::from_min_size(rect.min, vec2(tile, picture_height));
             let image = image.shrink2(vec2(6.0, 0.0)).with_min_y(rect.top() + 6.0);
             picture(ui, image, &tab.folder, id, thumbs);
@@ -382,6 +450,15 @@ pub fn grid(
     });
 }
 
+fn heading(ui: &Ui, at: egui::Pos2, title: &str, count: usize) {
+    let title_rect = ui.painter().text(at, Align2::LEFT_CENTER, title, FontId::proportional(15.0), theme::TEXT);
+    let right = pos2(title_rect.right() + 10.0, at.y);
+    ui.painter().text(right, Align2::LEFT_CENTER, format_count(count), FontId::proportional(12.5), theme::WEAK);
+    // So that screen readers and tests can find it.
+    let response = ui.interact(title_rect, Id::unique(("heading", title)), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+}
+
 fn badge(ui: &Ui, at: egui::Pos2, anchor: Align2, text: &str, color: Color32) {
     let galley =
         ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(11.0), color);
@@ -391,9 +468,15 @@ fn badge(ui: &Ui, at: egui::Pos2, anchor: Align2, text: &str, color: Color32) {
 }
 
 pub fn details(ui: &mut Ui, tab: &Tab, thumbs: &mut Thumbs) {
-    let Some(id) = tab.selected else {
+    let Some(id) = tab.single() else {
         ui.add_space(24.0);
-        ui.vertical_centered(|ui| ui.weak("Select an item to see its details"));
+        ui.vertical_centered(|ui| match tab.selected_count() {
+            0 => ui.weak("Select an item to see its details"),
+            n => {
+                ui.strong(format!("{} items selected", format_count(n)));
+                ui.weak(format_size(tab.selected_size()))
+            }
+        });
         return;
     };
     let folder = &tab.folder;
@@ -419,6 +502,9 @@ pub fn details(ui: &mut Ui, tab: &Tab, thumbs: &mut Thumbs) {
             fact("Size", format_size(entry.size));
         }
         fact("Modified", format_time(entry.modified));
+        if folder.dir_of(entry) != folder.path {
+            fact("Folder", crate::tab::folder_label(folder.dir_of(entry)));
+        }
         if let Some(sequence) = folder.sequence(id) {
             let found = &sequence.found;
             fact("Frames", format_count(found.files.len()));

@@ -132,7 +132,7 @@ fn measure(dir: &Path, runs: usize) -> std::io::Result<()> {
         "{} files, {} sequences, {} rows shown",
         first.folder.entries.len(),
         first.folder.sequences.len(),
-        first.order.len()
+        first.view.order.len()
     );
     println!("First load: {:.2} ms", ms(first.stats.total()));
 

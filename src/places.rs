@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+    BHID_EnumItems, FOLDERID_CameraRoll, FOLDERID_PicturesLibrary, FOLDERID_Screenshots, FOLDERID_VideosLibrary, IShellItemArray, IShellLibrary, LFF_FORCEFILESYSTEM, ShellLibrary, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
     FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_SavedGames, FOLDERID_Videos,
     IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, SHGetNameFromIDList, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
@@ -26,6 +26,7 @@ use windows::core::{GUID, HSTRING, Interface, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key};
 
 use crate::icons::Icon;
+use crate::pages::Page;
 use crate::winfs::{self, DriveKind, Space};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,8 +155,28 @@ pub(crate) fn shell_children(parsing_name: &str, mut each: impl FnMut(IShellItem
 /// Home and Gallery.
 pub fn top() -> Vec<Place> {
     let home = known(&FOLDERID_Profile).map(|p| Place::new("Home", p, Kind::Home));
-    let gallery = known(&FOLDERID_Pictures).map(|p| Place::new("Gallery", p, Kind::Gallery));
-    home.into_iter().chain(gallery).collect()
+    let gallery = Place::new("Gallery", Page::Gallery.path(), Kind::Gallery);
+    home.into_iter().chain([gallery]).collect()
+}
+
+/// Where photos and videos are kept: the folders that the Pictures and Videos
+/// libraries of Windows include, and the usual ones next to them.
+pub fn gallery_folders() -> Vec<PathBuf> {
+    let _com = Com::new();
+    let library = |id: &GUID| -> windows::core::Result<Vec<PathBuf>> {
+        // SAFETY: plain COM calls on live objects.
+        unsafe {
+            let library: IShellLibrary = CoCreateInstance(&ShellLibrary, None, CLSCTX_INPROC_SERVER)?;
+            library.LoadLibraryFromKnownFolder(id, STGM_READ.0)?;
+            let folders: IShellItemArray = library.GetFolders(LFF_FORCEFILESYSTEM)?;
+            Ok(crate::clipboard::paths_of(&folders))
+        }
+    };
+    let libraries = [&FOLDERID_PicturesLibrary, &FOLDERID_VideosLibrary];
+    let mut folders: Vec<PathBuf> = libraries.into_iter().filter_map(|id| library(id).ok()).flatten().collect();
+    let usual = [&FOLDERID_Pictures, &FOLDERID_Videos, &FOLDERID_CameraRoll, &FOLDERID_Screenshots];
+    folders.extend(usual.into_iter().filter_map(known));
+    folders
 }
 
 /// Sync folders such as OneDrive and Synology Drive. Sync programs register

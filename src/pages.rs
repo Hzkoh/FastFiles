@@ -22,15 +22,23 @@ use crate::{theme, winfs};
 pub enum Page {
     ThisPc,
     Network,
+    /// Photos and videos. Drawn like a folder, unlike the other two.
+    Gallery,
 }
 
 impl Page {
-    const ALL: [Self; 2] = [Self::ThisPc, Self::Network];
+    const ALL: [Self; 3] = [Self::ThisPc, Self::Network, Self::Gallery];
+
+    /// Pages that show cards instead of files.
+    pub fn of_cards(path: &Path) -> Option<Self> {
+        Self::of(path).filter(|page| *page != Self::Gallery)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
             Self::ThisPc => "This PC",
             Self::Network => "Network",
+            Self::Gallery => "Gallery",
         }
     }
 
@@ -38,6 +46,7 @@ impl Page {
         match self {
             Self::ThisPc => "::ThisPC".into(),
             Self::Network => "::Network".into(),
+            Self::Gallery => "::Gallery".into(),
         }
     }
 
@@ -46,6 +55,7 @@ impl Page {
         match path.to_str()? {
             "::ThisPC" => Some(Self::ThisPc),
             "::Network" => Some(Self::Network),
+            "::Gallery" => Some(Self::Gallery),
             _ => None,
         }
     }

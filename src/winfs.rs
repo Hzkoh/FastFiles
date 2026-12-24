@@ -201,6 +201,30 @@ pub fn format_time(filetime: u64) -> String {
     )
 }
 
+/// Year and month in local time.
+pub fn month_of(filetime: u64) -> (u16, u16) {
+    let ft = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: valid pointers to values that outlive the calls.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if ok && filetime != 0 { (local.wYear, local.wMonth) } else { (0, 0) }
+}
+
+pub fn month_title((year, month): (u16, u16)) -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December",
+    ];
+    match MONTHS.get((month as usize).wrapping_sub(1)) {
+        Some(name) => format!("{name} {year}"),
+        None => "No date".into(),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DriveKind {
     Local,

@@ -1,8 +1,10 @@
-//! FastFiles: a read-only file explorer for Windows.
+//! FastFiles: a fast file explorer for Windows.
 
 pub mod app;
+pub mod clipboard;
 pub mod devices;
 pub mod folder;
+pub mod gallery;
 pub mod gui_bench;
 pub mod icons;
 pub mod network;
@@ -17,4 +19,5 @@ pub mod thumbs;
 pub mod views;
 #[cfg(test)]
 mod ui_tests;
+pub mod window;
 pub mod winfs;

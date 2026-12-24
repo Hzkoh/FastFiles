@@ -625,7 +625,7 @@ impl Sidebar {
                             theme::tooltip_right(&note, &text);
                         }
                     }
-                    RowKind::Item(kind) => {
+                    RowKind::Item(_) => {
                         let offline = self.is_offline(&row.key);
                         let open = self.expanded.contains(&(row.section, row.key.clone()));
                         let pinned = self.pinned.contains(&row.key);
@@ -635,10 +635,7 @@ impl Sidebar {
                             Click::Arrow => toggle = Some(i),
                             Click::Open => {
                                 self.clicked = Some((row.section, row.key.clone()));
-                                actions.push(match kind {
-                                    Kind::Gallery => Action::Gallery(row.path.clone()),
-                                    _ => Action::Navigate(row.path.clone()),
-                                });
+                                actions.push(Action::Navigate(row.path.clone()));
                             }
                         }
                     }
@@ -799,6 +796,9 @@ fn draw_item(ui: &egui::Ui, rect: Rect, row: &Row, state: ItemState, actions: &m
             actions.push(Action::NewTab(row.path.clone()));
             ui.close();
         }
+        if Page::of(&row.path).is_some() {
+            return;
+        }
         if ui.button("Copy path").clicked() {
             ui.ctx().copy_text(row.path.to_string_lossy().into_owned());
             ui.close();
@@ -808,7 +808,10 @@ fn draw_item(ui: &egui::Ui, rect: Rect, row: &Row, state: ItemState, actions: &m
     if response.middle_clicked() {
         actions.push(Action::NewTab(row.path.clone()));
     }
-    let path = row.path.to_string_lossy();
+    let path = match Page::of(&row.path) {
+        Some(page) => page.title().into(),
+        None => row.path.to_string_lossy(),
+    };
     let tip = if cut { format!("{}\n{path}", row.label) } else { path.into_owned() };
     theme::tooltip_right(&response, &tip);
 

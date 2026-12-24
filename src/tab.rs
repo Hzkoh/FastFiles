@@ -1,5 +1,6 @@
 //! One tab: its folder, history, and the background jobs that belong to it.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::app::{Env, Msg};
-use crate::folder::{self, Folder, ItemId, LoadStats, Loaded, ViewParams};
+use crate::folder::{self, Folder, Group, ItemId, LoadStats, Loaded, SortBy, View, ViewParams};
 use crate::pages::Page;
-use crate::winfs;
+use crate::{gallery, winfs};
 
 /// Whether the folder needs a user name and password.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,11 +32,19 @@ pub struct Tab {
     pub folder: Arc<Folder>,
     /// Visible rows, sorted and filtered.
     pub order: Vec<ItemId>,
+    /// Headings between the rows, such as months.
+    pub groups: Vec<Group>,
     pub params: ViewParams,
-    pub selected: Option<ItemId>,
-    pub scroll_to_selected: bool,
-    /// Select this item once the folder has loaded.
-    select_name: Option<String>,
+    /// Where the keyboard is. Usually also selected.
+    pub cursor: Option<ItemId>,
+    /// Change this only through the methods below.
+    selection: HashSet<ItemId>,
+    selected_size: u64,
+    /// Where a range that is selected with Shift starts.
+    anchor: Option<ItemId>,
+    pub scroll_to_cursor: bool,
+    /// Select these items as soon as they are loaded.
+    select: HashSet<String>,
 
     pub loading: bool,
     pub started: Instant,
@@ -55,6 +64,9 @@ pub struct Tab {
     latest_view: Arc<AtomicU64>,
 
     pub grid: bool,
+    /// How the other kind of folder is shown: the Gallery, or all the normal ones.
+    other_look: (SortBy, bool, bool),
+    in_gallery: bool,
     /// Items per row in the last drawn frame, for the arrow keys.
     pub columns: usize,
     /// Rows that fit on screen in the last drawn frame, for Page Up/Down.
@@ -77,10 +89,14 @@ impl Tab {
             at: 0,
             folder: Arc::default(),
             order: Vec::new(),
+            groups: Vec::new(),
             params: ViewParams::default(),
-            selected: None,
-            scroll_to_selected: false,
-            select_name: None,
+            cursor: None,
+            selection: HashSet::new(),
+            selected_size: 0,
+            anchor: None,
+            scroll_to_cursor: false,
+            select: HashSet::new(),
             loading: false,
             started: Instant::now(),
             error: None,
@@ -95,12 +111,112 @@ impl Tab {
             shown_view: 0,
             latest_view: Arc::default(),
             grid: false,
+            other_look: (SortBy::Modified, true, true),
+            in_gallery: false,
             columns: 1,
             page: 1,
             force_scroll: None,
         };
+        tab.choose_look();
         tab.start_load(env);
         tab
+    }
+
+    /// The Gallery starts as a grid with the newest first. Both looks are remembered.
+    fn choose_look(&mut self) {
+        let gallery = Page::of(&self.path) == Some(Page::Gallery);
+        if gallery != self.in_gallery {
+            self.in_gallery = gallery;
+            let now = (self.params.sort, self.params.descending, self.grid);
+            (self.params.sort, self.params.descending, self.grid) = std::mem::replace(&mut self.other_look, now);
+        }
+    }
+
+    pub fn is_selected(&self, id: ItemId) -> bool {
+        self.selection.contains(&id)
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selection.len()
+    }
+
+    /// Bytes in the selected files.
+    pub fn selected_size(&self) -> u64 {
+        self.selected_size
+    }
+
+    /// The selected items that are visible, from top to bottom.
+    pub fn selected(&self) -> Vec<ItemId> {
+        match self.selection.len() {
+            0 => Vec::new(),
+            _ => self.order.iter().copied().filter(|id| self.selection.contains(id)).collect(),
+        }
+    }
+
+    /// The selected item, if it is exactly one.
+    pub fn single(&self) -> Option<ItemId> {
+        self.selection.iter().next().copied().filter(|_| self.selection.len() == 1)
+    }
+
+    fn set_selection(&mut self, selection: HashSet<ItemId>) {
+        self.selected_size = selection.iter().map(|&id| self.folder.entry(id).size).sum();
+        self.selection = selection;
+    }
+
+    pub fn select_only(&mut self, id: ItemId) {
+        self.cursor = Some(id);
+        self.anchor = Some(id);
+        self.set_selection(HashSet::from([id]));
+    }
+
+    /// Ctrl+click.
+    pub fn toggle(&mut self, id: ItemId) {
+        let mut selection = std::mem::take(&mut self.selection);
+        if !selection.remove(&id) {
+            selection.insert(id);
+        }
+        self.cursor = Some(id);
+        self.anchor = Some(id);
+        self.set_selection(selection);
+    }
+
+    /// Shift+click: everything from the last normal click up to this item.
+    pub fn select_to(&mut self, id: ItemId) {
+        let at = |id: ItemId| self.order.iter().position(|&o| o == id);
+        let Some(to) = at(id) else { return };
+        let from = self.anchor.and_then(at).unwrap_or(to);
+        let range = &self.order[from.min(to)..=from.max(to)];
+        let selection = range.iter().copied().collect();
+        self.cursor = Some(id);
+        self.set_selection(selection);
+    }
+
+    pub fn select_all(&mut self) {
+        let all = self.order.iter().copied().collect();
+        self.set_selection(all);
+    }
+
+    pub fn select_nothing(&mut self) {
+        self.anchor = None;
+        self.set_selection(HashSet::new());
+    }
+
+    /// Selects items by name, now or once they show up.
+    pub fn select_later(&mut self, names: impl IntoIterator<Item = String>) {
+        self.select = names.into_iter().collect();
+    }
+
+    fn show_view(&mut self, view: View) {
+        self.order = view.order;
+        self.groups = view.groups;
+    }
+
+    /// What the filter hides is no longer selected, so no command can hit it.
+    fn drop_invisible(&mut self) {
+        let visible: HashSet<ItemId> = self.selected().into_iter().collect();
+        if visible.len() < self.selection.len() {
+            self.set_selection(visible);
+        }
     }
 
     #[cfg(test)]
@@ -155,24 +271,26 @@ impl Tab {
         let target = self.history[self.at].clone();
         // Coming out of a subfolder: select it, so you see where you were.
         let above = winfs::path_key(&target);
-        self.select_name = winfs::trail(&self.path)
+        self.select = winfs::trail(&self.path)
             .windows(2)
-            .find(|pair| winfs::path_key(&pair[0]) == above)
-            .map(|pair| folder_label(&pair[1]));
+            .filter(|pair| winfs::path_key(&pair[0]) == above)
+            .map(|pair| folder_label(&pair[1]))
+            .collect();
         self.path = target;
+        self.choose_look();
         self.login_asked = false;
         self.device = None;
         self.params.filter.clear();
-        self.selected = None;
+        self.cursor = None;
+        self.select_nothing();
         self.stats = None;
-        self.order = Vec::new();
+        self.show_view(View::default());
         drop_later(std::mem::take(&mut self.folder));
         self.start_load(env);
     }
 
     /// Reloads, showing the old contents until the new ones are ready.
     pub fn refresh(&mut self, env: &Env) {
-        self.select_name = self.selected.map(|id| self.folder.entry(id).name.clone());
         self.start_load(env);
     }
 
@@ -184,7 +302,7 @@ impl Tab {
         self.error = None;
         self.login = Login::No;
         self.started = Instant::now();
-        if Page::of(&self.path).is_some() {
+        if Page::of_cards(&self.path).is_some() {
             // Pages fill themselves.
             self.loading = false;
             return;
@@ -197,9 +315,14 @@ impl Tab {
         let (path, params) = (self.path.clone(), self.params.clone());
         let (cancel, env) = (self.cancel.clone(), env.clone());
         std::thread::spawn(move || {
-            let result = folder::load(&path, &params, &cancel, |partial| {
+            let on_partial = |partial| {
                 env.send(Msg::Folder { tab, load_gen, result: Ok(partial) });
-            });
+            };
+            let result = if Page::of(&path) == Some(Page::Gallery) {
+                gallery::load(&params, &cancel, on_partial)
+            } else {
+                folder::load(&path, &params, &cancel, on_partial)
+            };
             if !cancel.load(Ordering::Relaxed) {
                 env.send(Msg::Folder { tab, load_gen, result });
             }
@@ -215,24 +338,38 @@ impl Tab {
                 self.loading = false;
                 self.error = Some(describe(&error));
                 self.login = login_for(&error, &self.path);
-                self.order = Vec::new();
-                self.selected = None;
+                self.show_view(View::default());
+                self.cursor = None;
+                self.select_nothing();
                 drop_later(std::mem::take(&mut self.folder));
             }
             Ok(loaded) => {
                 let first = self.stats.is_none();
-                let keep = match self.selected {
-                    Some(id) => Some(self.folder.entry(id).name.clone()),
-                    None => self.select_name.clone(),
-                };
+                // Item numbers change with every load, names do not.
+                let key = |id: &ItemId| self.folder.key(*id).into_owned();
+                let keep: HashSet<String> = self.selection.iter().map(key).collect();
+                let cursor: HashSet<String> = self.cursor.iter().map(key).collect();
                 drop_later(std::mem::replace(&mut self.folder, loaded.folder));
-                self.order = loaded.order;
+                self.show_view(loaded.view);
                 self.stats = Some(loaded.stats);
-                self.selected = keep.and_then(|name| self.folder.find(&name));
-                self.scroll_to_selected |= first && self.selected.is_some();
+                let wanted = self.folder.find(&self.select);
+                if wanted.is_empty() {
+                    self.cursor = self.folder.find(&cursor).into_iter().next();
+                    self.anchor = self.cursor;
+                    let kept = self.folder.find(&keep);
+                    self.set_selection(kept);
+                } else {
+                    self.select.clear();
+                    self.cursor = self.order.iter().copied().find(|id| wanted.contains(id));
+                    self.anchor = self.cursor;
+                    self.set_selection(wanted);
+                    self.scroll_to_cursor = true;
+                }
+                self.drop_invisible();
+                self.scroll_to_cursor |= first && self.cursor.is_some();
                 if loaded.complete {
                     self.loading = false;
-                    self.select_name = None;
+                    self.select.clear();
                 }
                 // Row numbers from older view jobs refer to the previous folder.
                 self.view_gen += 1;
@@ -254,15 +391,16 @@ impl Tab {
         rayon::spawn(move || {
             // Skip work that a newer keystroke has already replaced.
             if latest.load(Ordering::Relaxed) == view_gen {
-                let order = folder::compute_view(&folder, &params);
-                env.send(Msg::View { tab, view_gen, order });
+                let view = folder::compute_view(&folder, &params);
+                env.send(Msg::View { tab, view_gen, view });
             }
         });
     }
 
-    pub fn on_view(&mut self, view_gen: u64, order: Vec<ItemId>) {
+    pub fn on_view(&mut self, view_gen: u64, view: View) {
         if view_gen == self.view_gen {
-            self.order = order;
+            self.show_view(view);
+            self.drop_invisible();
             self.shown_view = view_gen;
         }
     }
@@ -272,20 +410,62 @@ impl Tab {
         self.shown_view != self.view_gen
     }
 
-    /// Moves the selection by `delta` rows in the current order.
-    pub fn move_selection(&mut self, delta: isize) {
+    /// Moves the selection by `delta` items. With `extend` it grows instead.
+    pub fn move_by(&mut self, delta: isize, extend: bool) {
         if self.order.is_empty() {
             return;
         }
         let last = self.order.len() - 1;
-        let now = self.selected.and_then(|id| self.order.iter().position(|&o| o == id));
-        let next = match now {
+        let next = match self.cursor_row() {
             Some(now) => now.saturating_add_signed(delta).min(last),
             None if delta == isize::MAX => last,
             None => 0,
         };
-        self.selected = Some(self.order[next]);
-        self.scroll_to_selected = true;
+        self.move_to(next, extend);
+    }
+
+    /// One row up or down in the same column, also across a heading.
+    pub fn move_line(&mut self, down: bool, extend: bool) {
+        let Some(now) = self.cursor_row() else { return self.move_by(0, extend) };
+        let columns = self.columns.max(1);
+        let group = self.groups.partition_point(|g| g.start <= now);
+        let start = if group == 0 { 0 } else { self.groups[group - 1].start };
+        let end = self.groups.get(group).map_or(self.order.len(), |g| g.start);
+        let column = (now - start) % columns;
+        let next = if down {
+            let last_line = (end - 1 - start) / columns;
+            if now + columns < end {
+                now + columns
+            } else if (now - start) / columns < last_line {
+                end - 1
+            } else {
+                let next_end = self.groups.get(group + 1).map_or(self.order.len(), |g| g.start);
+                if end == self.order.len() { now } else { (end + column).min(next_end - 1) }
+            }
+        } else if now - start >= columns {
+            now - columns
+        } else if group < 2 {
+            now
+        } else {
+            let above = self.groups[group - 2].start;
+            let line = (start - 1 - above) / columns;
+            (above + line * columns + column).min(start - 1)
+        };
+        self.move_to(next, extend);
+    }
+
+    fn cursor_row(&self) -> Option<usize> {
+        let cursor = self.cursor?;
+        self.order.iter().position(|&id| id == cursor)
+    }
+
+    fn move_to(&mut self, row: usize, extend: bool) {
+        if extend {
+            self.select_to(self.order[row]);
+        } else {
+            self.select_only(self.order[row]);
+        }
+        self.scroll_to_cursor = true;
     }
 }
 

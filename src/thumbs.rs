@@ -52,7 +52,7 @@ fn asks_windows(ext_lower: &str) -> bool {
         )
 }
 
-fn can_decode(ext_lower: &str) -> bool {
+pub fn can_decode(ext_lower: &str) -> bool {
     matches!(
         ext_lower,
         "png" | "jpg" | "jpeg" | "jpe" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "tga" | "ico"
@@ -283,7 +283,15 @@ fn from_windows(path: &Path) -> Option<ColorImage> {
     }
 }
 
-fn decode(path: &Path) -> Option<ColorImage> {
+/// Width times height, without decoding the image.
+pub fn pixel_count(path: &Path) -> Option<u64> {
+    let reader = ImageReader::open(winfs::long_path(path)).ok()?.with_guessed_format().ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    Some(width as u64 * height as u64)
+}
+
+/// Reads an image the right way up and ready to be shown, not larger than `max_side`.
+pub fn read_image(path: &Path, max_side: Option<u32>) -> Option<DynamicImage> {
     let mut reader =
         ImageReader::open(winfs::long_path(path)).ok()?.with_guessed_format().ok()?;
     let mut limits = Limits::default();
@@ -292,8 +300,10 @@ fn decode(path: &Path) -> Option<ColorImage> {
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
-    if image.width() > MAX_SIDE || image.height() > MAX_SIDE {
-        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    if let Some(side) = max_side
+        && (image.width() > side || image.height() > side)
+    {
+        image = image.thumbnail(side, side);
     }
     image.apply_orientation(orientation);
 
@@ -307,7 +317,11 @@ fn decode(path: &Path) -> Option<ColorImage> {
         }
         image = DynamicImage::ImageRgba32F(float);
     }
-    let rgba = image.into_rgba8();
+    Some(image)
+}
+
+fn decode(path: &Path) -> Option<ColorImage> {
+    let rgba = read_image(path, Some(MAX_SIDE))?.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }

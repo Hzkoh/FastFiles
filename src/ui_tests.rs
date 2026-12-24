@@ -120,8 +120,9 @@ impl Ui {
     fn key(&mut self, modifiers: Modifiers, key: Key) {
         for pressed in [true, false] {
             let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-            self.frame(vec![event]);
+            self.frame(vec![Event::ModifiersChanged(modifiers), event]);
         }
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         self.settle();
     }
 
@@ -165,7 +166,7 @@ impl Ui {
 
     fn selected(&mut self) -> Option<String> {
         let tab = self.app.tab();
-        tab.selected.map(|id| tab.folder.entry(id).name.clone())
+        tab.single().map(|id| tab.folder.entry(id).name.clone())
     }
 }
 
@@ -655,4 +656,97 @@ fn tooltip_waits_and_stays_beside_the_sidebar() {
     ui.frame(vec![]);
     let tip = ui.nodes.iter().find(|(l, _)| *l == tip).unwrap().1;
     assert!(tip.left() >= row.right(), "{tip:?} covers the sidebar {row:?}");
+}
+
+impl Ui {
+    fn click_with(&mut self, label: &str, modifiers: Modifiers) {
+        let pos = self.nodes.iter().rfind(|(l, r)| l == label && r.left() > 200.0).unwrap().1.center();
+        self.frame(vec![Event::PointerMoved(pos), Event::ModifiersChanged(modifiers)]);
+        for pressed in [true, false] {
+            let button = PointerButton::Primary;
+            self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.settle();
+    }
+
+    fn all_selected(&mut self) -> Vec<String> {
+        let tab = self.app.tab();
+        tab.selected().iter().map(|&id| tab.folder.entry(id).name.clone()).collect()
+    }
+}
+
+#[test]
+fn selecting_several_items() {
+    let dir = TempDir::new("several");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("beta", 1);
+    ui.click_with("readme.txt", Modifiers::SHIFT);
+    assert_eq!(ui.all_selected(), ["beta", "blue.txt", "frame_0001-0005.png", "readme.txt"]);
+    ui.click_with("blue.txt", Modifiers::COMMAND);
+    ui.click_with("red.txt", Modifiers::COMMAND);
+    assert_eq!(ui.all_selected(), ["beta", "frame_0001-0005.png", "readme.txt", "red.txt"]);
+    assert!(ui.shows("4 items selected"));
+
+    // A right-click on the selection keeps it.
+    ui.click_right("readme.txt");
+    assert_eq!(ui.all_selected().len(), 4);
+    ui.key(Modifiers::NONE, Key::Escape);
+    // It survives a refresh, but nothing hidden by the filter stays selected.
+    ui.key(Modifiers::NONE, Key::F5);
+    assert_eq!(ui.all_selected().len(), 4);
+    ui.type_text("red");
+    assert_eq!(ui.all_selected(), ["red.txt"]);
+    ui.key(Modifiers::NONE, Key::Escape);
+
+    ui.key(Modifiers::CTRL, Key::A);
+    assert_eq!(ui.all_selected().len(), 6);
+    ui.click("alpha", 1);
+    ui.key(Modifiers::SHIFT, Key::ArrowDown);
+    ui.key(Modifiers::SHIFT, Key::ArrowDown);
+    assert_eq!(ui.all_selected(), ["alpha", "beta", "blue.txt"]);
+    // Below the last row is empty space.
+    ui.click_at(pos2(600.0, 600.0), 1);
+    assert!(ui.all_selected().is_empty());
+}
+
+#[test]
+fn gallery_collects_by_month() {
+    let dir = TempDir::new("gallery");
+    let stamp = |name: &str, days: u64| {
+        let file = std::fs::File::options().write(true).open(dir.0.join(name)).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(days * 86_400 + 43_200)).unwrap();
+    };
+    std::fs::copy(dir.0.join("frame_0001.png"), dir.0.join("alpha").join("inner").join("deep.png")).unwrap();
+    for (name, days) in [("frame_0001.png", 19_737), ("frame_0002.png", 19_738), ("frame_0003.png", 19_739)] {
+        stamp(name, days); // January 2024
+    }
+    stamp("frame_0005.png", 19_797); // March 2024
+    stamp("alpha/inner/deep.png", 19_798);
+    *crate::gallery::TEST_FOLDERS.lock().unwrap() = vec![dir.0.clone()];
+
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::Top, &[("Gallery", &Page::Gallery.path(), Kind::Gallery)]);
+    ui.click_at(ui.in_sidebar("Gallery").center(), 1);
+    assert_eq!(ui.path(), Page::Gallery.path());
+    assert!(ui.app.tab().grid);
+    // No sequences, no other files, newest first.
+    assert_eq!(ui.rows(), ["deep.png", "frame_0005.png", "frame_0003.png", "frame_0002.png", "frame_0001.png"]);
+    assert!(ui.shows("March 2024") && ui.shows("January 2024"));
+
+    // Down goes to the same column of the next month, not eight items ahead.
+    ui.key(Modifiers::NONE, Key::Home);
+    ui.key(Modifiers::NONE, Key::ArrowRight);
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(ui.selected().as_deref(), Some("frame_0002.png"));
+    ui.key(Modifiers::NONE, Key::ArrowUp);
+    assert_eq!(ui.selected().as_deref(), Some("frame_0005.png"));
+    // Files keep their real place.
+    let tab = ui.app.tab();
+    assert_eq!(tab.folder.open_path(tab.order[0]), dir.0.join("alpha").join("inner").join("deep.png"));
+
+    // A normal folder is a list by name again.
+    ui.key(Modifiers::ALT, Key::ArrowLeft);
+    assert!(!ui.app.tab().grid);
+    assert_eq!(ui.rows()[..2], ["alpha", "beta"]);
 }

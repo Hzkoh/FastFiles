@@ -3,7 +3,9 @@
 //! A `Folder` never changes after it is built, so background threads and the UI
 //! share it through an `Arc` without locks.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +26,8 @@ pub struct Entry {
     pub size: u64,
     pub modified: u64,
     pub attrs: u32,
+    /// Which of `Folder::dirs` it is in.
+    dir: u32,
 }
 
 impl Entry {
@@ -36,6 +40,7 @@ impl Entry {
             size: raw.size,
             modified: raw.modified,
             attrs: raw.attrs,
+            dir: 0,
         }
     }
 
@@ -96,6 +101,8 @@ pub type ItemId = u32;
 #[derive(Debug, Default)]
 pub struct Folder {
     pub path: PathBuf,
+    /// Only for the Gallery: the real folders its files are in.
+    dirs: Vec<PathBuf>,
     pub entries: Vec<Entry>,
     pub sequences: Vec<Sequence>,
     /// For each entry, whether a sequence contains it.
@@ -130,7 +137,41 @@ impl Folder {
             })
             .collect();
         let hidden = entries.iter().filter(|e| e.is_hidden()).count();
-        Self { path, entries, sequences, in_sequence, hidden }
+        Self { path, dirs: Vec::new(), entries, sequences, in_sequence, hidden }
+    }
+
+    /// Files from many folders in one list.
+    pub fn collect(path: PathBuf, found: Vec<(PathBuf, Vec<RawEntry>)>) -> Self {
+        let (mut dirs, mut raw) = (Vec::new(), Vec::new());
+        for (dir, files) in found {
+            raw.extend(files.into_iter().map(|file| (dirs.len() as u32, file)));
+            dirs.push(dir);
+        }
+        let entries: Vec<Entry> = raw
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|(dir, raw)| Entry { dir, ..Entry::new(raw) })
+            .collect();
+        Self { path, dirs, in_sequence: vec![false; entries.len()], entries, ..Self::default() }
+    }
+
+    /// The folder that really holds this entry.
+    pub fn dir_of(&self, entry: &Entry) -> &Path {
+        self.dirs.get(entry.dir as usize).unwrap_or(&self.path)
+    }
+
+    pub fn path_of(&self, entry: &Entry) -> PathBuf {
+        self.dir_of(entry).join(&entry.name)
+    }
+
+    /// Every real file behind a row: all frames of a sequence.
+    pub fn files(&self, id: ItemId) -> Vec<PathBuf> {
+        match self.sequence(id) {
+            Some(sequence) => {
+                sequence.found.files.iter().map(|&f| self.path_of(&self.entries[f as usize])).collect()
+            }
+            None => vec![self.path_of(self.entry(id))],
+        }
     }
 
     pub fn sequence(&self, id: ItemId) -> Option<&Sequence> {
@@ -154,7 +195,7 @@ impl Folder {
 
     /// What opens on double-click. For a sequence, its first frame.
     pub fn open_path(&self, id: ItemId) -> PathBuf {
-        self.path.join(&self.file(id, |files| files[0]).name)
+        self.path_of(self.file(id, |files| files[0]))
     }
 
     /// The file used as thumbnail. For a sequence the middle frame, since the
@@ -163,9 +204,20 @@ impl Folder {
         self.file(id, |files| files[files.len() / 2])
     }
 
-    pub fn find(&self, name: &str) -> Option<ItemId> {
-        let sequences = self.sequences.iter().map(|s| &s.entry);
-        self.entries.iter().chain(sequences).position(|e| e.name == name).map(|i| i as ItemId)
+    /// Names an item so that it can be found again after loading.
+    pub fn key(&self, id: ItemId) -> Cow<'_, str> {
+        let entry = self.entry(id);
+        if self.dirs.is_empty() {
+            return Cow::Borrowed(&entry.name);
+        }
+        Cow::Owned(self.path_of(entry).to_string_lossy().into_owned())
+    }
+
+    pub fn find(&self, keys: &HashSet<String>) -> HashSet<ItemId> {
+        if keys.is_empty() {
+            return HashSet::new();
+        }
+        self.all_ids().filter(|&id| keys.contains(self.key(id).as_ref())).collect()
     }
 
     fn all_ids(&self) -> std::ops::Range<ItemId> {
@@ -260,8 +312,36 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
     pattern[p..].iter().all(|&c| c == b'*')
 }
 
+/// Rows that belong together, up to the start of the next group.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Group {
+    pub title: String,
+    pub start: usize,
+}
+
+/// What is shown of a folder.
+#[derive(Default)]
+pub struct View {
+    pub order: Vec<ItemId>,
+    /// Empty when there are no groups.
+    pub groups: Vec<Group>,
+}
+
+fn by_month(folder: &Folder, order: &[ItemId]) -> Vec<Group> {
+    let mut groups = Vec::new();
+    let mut last = None;
+    for (start, &id) in order.iter().enumerate() {
+        let month = winfs::month_of(folder.entry(id).modified);
+        if last != Some(month) {
+            last = Some(month);
+            groups.push(Group { title: winfs::month_title(month), start });
+        }
+    }
+    groups
+}
+
 /// Filters and sorts. Runs in the background; uses all cores for big folders.
-pub fn compute_view(folder: &Folder, params: &ViewParams) -> Vec<ItemId> {
+pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
     let filter = Filter::new(&params.filter);
     let visible = |&id: &ItemId| {
         let entry = folder.entry(id);
@@ -303,7 +383,9 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> Vec<ItemId> {
             _ => by_name(),
         })
     });
-    ids
+    let monthly = !folder.dirs.is_empty() && params.sort == SortBy::Modified;
+    let groups = if monthly { by_month(folder, &ids) } else { Vec::new() };
+    View { order: ids, groups }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -324,7 +406,7 @@ impl LoadStats {
 
 pub struct Loaded {
     pub folder: Arc<Folder>,
-    pub order: Vec<ItemId>,
+    pub view: View,
     pub stats: LoadStats,
     /// False for the partial results sent while a slow folder is still loading.
     pub complete: bool,
@@ -343,10 +425,10 @@ pub fn load(
         let build_start = Instant::now();
         let folder = Folder::build(path.to_path_buf(), raw);
         let view_start = Instant::now();
-        let order = compute_view(&folder, params);
+        let view = compute_view(&folder, params);
         let stats =
             LoadStats { scan, build: view_start - build_start, view: view_start.elapsed() };
-        Loaded { folder: Arc::new(folder), order, stats, complete }
+        Loaded { folder: Arc::new(folder), view, stats, complete }
     };
     let mut next = Duration::from_millis(250);
     let raw = winfs::scan(path, cancel, |so_far| {
@@ -386,7 +468,7 @@ mod tests {
     }
 
     fn view(folder: &Folder, params: ViewParams) -> Vec<&str> {
-        compute_view(folder, &params).iter().map(|&id| folder.entry(id).name.as_str()).collect()
+        compute_view(folder, &params).order.iter().map(|&id| folder.entry(id).name.as_str()).collect()
     }
 
     #[test]

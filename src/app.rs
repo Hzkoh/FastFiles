@@ -1,7 +1,7 @@
 //! The window: tabs, toolbar, tree, status bar, and the wiring between them.
 
 use std::io;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, TextEdit, Ui, vec2,
 };
 
-use crate::folder::{ItemId, Loaded, SortBy};
+use crate::folder::{ItemId, Loaded, SortBy, View};
 use crate::network::{Device, Group, Network};
 use crate::pages::{self, Page};
 use crate::places::{self, Kind, Place, Probe, Status};
@@ -20,12 +20,13 @@ use crate::sidebar::{self, Sidebar, Source};
 use crate::tab::{self, Login, Tab, folder_label};
 use crate::thumbs::Thumbs;
 use crate::views::{self, format_count};
-use crate::{devices, icons, theme, winfs};
+use crate::window::{self, Shortcut};
+use crate::{clipboard, devices, icons, theme, winfs};
 
 /// Results of background work, sent to the UI thread.
 pub enum Msg {
     Folder { tab: u64, load_gen: u64, result: io::Result<Loaded> },
-    View { tab: u64, view_gen: u64, order: Vec<ItemId> },
+    View { tab: u64, view_gen: u64, view: View },
     Places { source: Source, places: Vec<Place>, done: bool },
     Probed { key: String, probe: Probe },
     KnownFolders(HashMap<String, icons::Icon>),
@@ -38,6 +39,10 @@ pub enum Msg {
     /// A drive was plugged in or removed.
     DrivesChanged,
     Notice(String),
+    /// A key that egui does not report properly.
+    Shortcut(Shortcut),
+    /// Files are on the clipboard, which now has this number.
+    Copied { count: usize, cut: Option<Vec<String>>, number: u32 },
     /// A file that was opened turned out to be a link to a folder.
     FollowLink { tab: u64, from: PathBuf, to: PathBuf },
 }
@@ -69,8 +74,9 @@ pub enum Action {
     Forward,
     Up,
     Refresh,
-    /// The pictures folder, as thumbnails.
-    Gallery(PathBuf),
+    Copy,
+    Cut,
+    CopyPath,
     Pin(PathBuf),
     Unpin(PathBuf),
     SaveSettings,
@@ -109,6 +115,8 @@ pub struct FastFiles {
     address: Option<String>,
     focus_address: bool,
     notice: Option<(String, Instant)>,
+    /// Files that were cut, as path keys, while the clipboard has this number.
+    pub(crate) cut: (HashSet<String>, u32),
     /// Turned off in tests, so they never start other programs.
     pub(crate) launch_files: bool,
 }
@@ -151,6 +159,7 @@ impl FastFiles {
             address: None,
             focus_address: false,
             notice: None,
+            cut: Default::default(),
             launch_files: true,
             env,
         };
@@ -162,6 +171,12 @@ impl FastFiles {
         app.sidebar.rebuild(&app.settings.data);
         app.reveal();
         app
+    }
+
+    /// For `window::attach`.
+    pub fn shortcuts(&self) -> impl Fn(Shortcut) + Send + Sync + 'static {
+        let env = self.env.clone();
+        move |shortcut| env.send(Msg::Shortcut(shortcut))
     }
 
     pub(crate) fn tab(&mut self) -> &mut Tab {
@@ -252,9 +267,9 @@ impl FastFiles {
                         self.sign_in(path);
                     }
                 }
-                Msg::View { tab, view_gen, order } => {
+                Msg::View { tab, view_gen, view } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                        tab.on_view(view_gen, order);
+                        tab.on_view(view_gen, view);
                     }
                 }
                 Msg::Places { source, places, done } => {
@@ -296,6 +311,13 @@ impl FastFiles {
                     self.sidebar.set_children(&path, result, &self.settings.data);
                 }
                 Msg::DrivesChanged => self.sidebar.ask(Source::ThisPc, &self.env),
+                Msg::Shortcut(shortcut) => self.shortcut(shortcut),
+                Msg::Copied { count, cut, number } => {
+                    let verb = if cut.is_some() { "Cut" } else { "Copied" };
+                    self.cut = (cut.into_iter().flatten().collect(), number);
+                    let text = if count == 1 { format!("{verb} 1 file") } else { format!("{verb} {} files", format_count(count)) };
+                    self.notice = Some((text, Instant::now()));
+                }
                 Msg::Notice(text) => self.notice = Some((text, Instant::now())),
                 Msg::FollowLink { tab, from, to } => {
                     // Unless the user has moved on in the meantime.
@@ -305,6 +327,51 @@ impl FastFiles {
                 }
             }
         }
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut) {
+        match shortcut {
+            Shortcut::ClipboardChanged if clipboard::number() != self.cut.1 => self.cut.0.clear(),
+            _ => {}
+        }
+    }
+
+    /// The real files behind the selection.
+    fn selected_files(&mut self) -> Vec<PathBuf> {
+        let tab = self.tab();
+        tab.selected().into_iter().flat_map(|id| tab.folder.files(id)).collect()
+    }
+
+    fn copy(&mut self, cut: bool) {
+        let paths = self.selected_files();
+        if paths.is_empty() || !self.launch_files {
+            return;
+        }
+        let tab = self.tab();
+        // Copying must not download a file that is only in the cloud.
+        let cloud_only = tab.selected().iter().any(|&id| tab.folder.entry(id).is_cloud_only());
+        let env = self.env.clone();
+        std::thread::spawn(move || {
+            let result = clipboard::put_files(&paths, cut, cloud_only);
+            env.send(match result {
+                Ok(number) => {
+                    let keys = cut.then(|| paths.iter().map(|p| winfs::path_key(p)).collect());
+                    Msg::Copied { count: paths.len(), cut: keys, number }
+                }
+                Err(error) => Msg::Notice(format!("Could not copy: {error}")),
+            });
+        });
+    }
+
+    /// The only command that copies text.
+    fn copy_path(&mut self) {
+        let tab = self.tab();
+        let mut paths: Vec<String> =
+            tab.selected().iter().map(|&id| tab.folder.open_path(id).to_string_lossy().into_owned()).collect();
+        if paths.is_empty() {
+            paths.push(tab.path.to_string_lossy().into_owned());
+        }
+        self.env.ctx.copy_text(paths.join("\r\n"));
     }
 
     pub(crate) fn act(&mut self, action: Action) {
@@ -339,13 +406,12 @@ impl FastFiles {
                 match Page::of(&path) {
                     Some(Page::Network) => self.sidebar.ask(Source::Computers, &env),
                     Some(Page::ThisPc) => self.sidebar.ask(Source::Media, &env),
-                    None => {}
+                    Some(Page::Gallery) | None => {}
                 }
             }
-            Action::Gallery(path) => {
-                self.tab().navigate(path, &env);
-                self.tab().grid = true;
-            }
+            Action::Copy => self.copy(false),
+            Action::Cut => self.copy(true),
+            Action::CopyPath => self.copy_path(),
             Action::Pin(path) => {
                 self.sidebar.pin(&path, &mut self.settings.data, &env);
                 self.settings.save();
@@ -418,7 +484,7 @@ impl FastFiles {
                 self.settings.save();
             }
         }
-        let page = Page::of(&self.tabs[self.active].path);
+        let page = Page::of_cards(&self.tabs[self.active].path);
         let device = page.and_then(|page| self.selected_device(page));
         let details = Panel::right("details")
             .frame(side.inner_margin(Margin::symmetric(12, 4)))
@@ -449,6 +515,7 @@ impl FastFiles {
                 let device = self.media.iter().find(|d| d.id == *id)?;
                 Some((self.network.like(device).unwrap_or(device), false))
             }
+            Page::Gallery => None,
         }
     }
 
@@ -470,7 +537,7 @@ impl FastFiles {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(text).size(15.0).weak()));
         };
-        if let Some(page) = Page::of(&tab.path) {
+        if let Some(page) = Page::of_cards(&tab.path) {
             let (selected, filter) = (&mut tab.device, &tab.params.filter);
             return match page {
                 Page::ThisPc => {
@@ -479,6 +546,7 @@ impl FastFiles {
                 Page::Network => {
                     pages::network(ui, &self.network, &self.sidebar, selected, filter, actions);
                 }
+                Page::Gallery => {}
             };
         }
         if let Some(error) = &tab.error {
@@ -514,6 +582,8 @@ impl FastFiles {
                 }
             } else if !tab.params.filter.is_empty() {
                 message(ui, "Nothing matches the filter");
+            } else if Page::of(&tab.path) == Some(Page::Gallery) {
+                message(ui, "No photos or videos in your Pictures and Videos folders");
             } else {
                 message(ui, "This folder is empty");
             }
@@ -615,7 +685,7 @@ impl FastFiles {
                     }
                 });
                 let tab = &mut self.tabs[self.active];
-                if Page::of(&tab.path).is_none() {
+                if Page::of_cards(&tab.path).is_none() {
                     ui.selectable_value(&mut tab.grid, true, "Grid");
                     ui.selectable_value(&mut tab.grid, false, "List");
                     if tab.grid {
@@ -714,12 +784,13 @@ impl FastFiles {
         let tab = &self.tabs[self.active];
         ui.horizontal(|ui| {
             let (files, shown) = (tab.folder.entries.len(), tab.order.len());
-            let page = Page::of(&tab.path);
+            let page = Page::of_cards(&tab.path);
             let mut text = if let Some(page) = page {
                 match page {
                     Page::ThisPc => format!("{} drives and locations", self.sidebar.drives().len() + self.media.len()),
                     Page::Network if self.network.count() == 1 => "1 device".into(),
                     Page::Network => format!("{} devices", format_count(self.network.count())),
+                    Page::Gallery => String::new(),
                 }
             } else if tab.params.filter.is_empty() {
                 format!("{} files and folders", format_count(files))
@@ -755,6 +826,7 @@ impl FastFiles {
 
     fn keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let typing = ctx.text_edit_focused();
+        window::set_typing(typing);
         let menu_open = egui::Popup::is_any_open(ctx);
         let pressed = |modifiers: Modifiers, key: Key| {
             ctx.input_mut(|i| i.consume_key(modifiers, key))
@@ -802,25 +874,40 @@ impl FastFiles {
             tab.params.filter.clear();
             tab.update_view(&env);
         }
-        let (row, page) = (tab.columns as isize, tab.page as isize);
-        for (key, delta) in [
-            (Key::ArrowUp, -row),
-            (Key::ArrowDown, row),
-            (Key::PageUp, -page),
-            (Key::PageDown, page),
-        ] {
+        let page = tab.page as isize;
+        // With Shift the selection grows instead of moving.
+        let extend = ctx.input(|i| i.modifiers.shift);
+        for (key, down) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
             if pressed(Modifiers::NONE, key) {
-                tab.move_selection(delta);
+                tab.move_line(down, extend);
+            }
+        }
+        for (key, delta) in [(Key::PageUp, -page), (Key::PageDown, page)] {
+            if pressed(Modifiers::NONE, key) {
+                tab.move_by(delta, extend);
             }
         }
         if ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) {
-            match tab.selected.filter(|id| tab.order.contains(id)) {
+            match tab.cursor.filter(|&id| tab.is_selected(id)) {
                 Some(id) => actions.push(Action::Open(id)),
-                None => tab.move_selection(0),
+                None => tab.move_by(0, false),
             }
         }
         if typing {
             return;
+        }
+        if pressed(Modifiers::CTRL, Key::A) {
+            tab.select_all();
+        }
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::C) {
+            actions.push(Action::CopyPath);
+        }
+        for event in ctx.input(|i| i.events.clone()) {
+            match event {
+                Event::Copy => actions.push(Action::Copy),
+                Event::Cut => actions.push(Action::Cut),
+                _ => {}
+            }
         }
         for (key, delta) in [
             (Key::ArrowLeft, -1),
@@ -829,7 +916,7 @@ impl FastFiles {
             (Key::End, isize::MAX),
         ] {
             if pressed(Modifiers::NONE, key) {
-                tab.move_selection(delta);
+                tab.move_by(delta, extend);
             }
         }
         if pressed(Modifiers::NONE, Key::Backspace) {
