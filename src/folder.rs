@@ -28,6 +28,9 @@ pub struct Entry {
     key: Box<[u8]>,
     pub size: u64,
     pub modified: u64,
+    /// What sorting and grouping by date use: when a photo was taken, when a recent
+    /// file was opened, and otherwise `modified`.
+    pub date: u64,
     pub attrs: u32,
     /// Which of `Folder::dirs` it is in.
     dir: u32,
@@ -42,6 +45,7 @@ impl Entry {
             name: raw.name,
             size: raw.size,
             modified: raw.modified,
+            date: raw.modified,
             attrs: raw.attrs,
             dir: 0,
         }
@@ -52,7 +56,7 @@ impl Entry {
     }
 
     pub fn is_hidden(&self) -> bool {
-        self.attrs & ATTR_HIDDEN != 0
+        is_hidden(&self.name, self.attrs)
     }
 
     pub fn is_cloud_only(&self) -> bool {
@@ -66,6 +70,11 @@ impl Entry {
             _ => "",
         }
     }
+}
+
+/// Hidden in Windows, or a folder like ".git", which programs keep for themselves.
+pub fn is_hidden(name: &str, attrs: u32) -> bool {
+    attrs & ATTR_HIDDEN != 0 || attrs & ATTR_DIRECTORY != 0 && name.starts_with('.')
 }
 
 /// Digit runs become '0', their length, then the digits, so that byte order
@@ -104,8 +113,10 @@ pub type ItemId = u32;
 #[derive(Debug, Default)]
 pub struct Folder {
     pub path: PathBuf,
-    /// Only for the Gallery: the real folders its files are in.
+    /// For lists from many places, such as the Gallery: the folders the files are in.
     dirs: Vec<PathBuf>,
+    /// This many entries at the start are favorites, on the Home page.
+    favorites: usize,
     pub entries: Vec<Entry>,
     pub sequences: Vec<Sequence>,
     /// For each entry, whether a sequence contains it.
@@ -140,7 +151,7 @@ impl Folder {
             })
             .collect();
         let hidden = entries.iter().filter(|e| e.is_hidden()).count();
-        Self { path, dirs: Vec::new(), entries, sequences, in_sequence, hidden }
+        Self { path, dirs: Vec::new(), favorites: 0, entries, sequences, in_sequence, hidden }
     }
 
     /// Files from many folders in one list.
@@ -156,6 +167,22 @@ impl Folder {
             .map(|(dir, raw)| Entry { dir, ..Entry::new(raw) })
             .collect();
         Self { path, dirs, in_sequence: vec![false; entries.len()], entries, ..Self::default() }
+    }
+
+    /// One date for each entry, see `Entry::date`.
+    pub fn set_dates(&mut self, dates: impl Iterator<Item = u64>) {
+        for (entry, date) in self.entries.iter_mut().zip(dates) {
+            entry.date = date;
+        }
+    }
+
+    pub fn set_favorites(&mut self, count: usize) {
+        self.favorites = count;
+    }
+
+    /// Whether the files come from many folders.
+    pub fn is_collection(&self) -> bool {
+        !self.dirs.is_empty()
     }
 
     /// The folder that really holds this entry.
@@ -228,7 +255,7 @@ impl Folder {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum SortBy {
     Name,
     Type,
@@ -256,6 +283,8 @@ pub enum GroupBy {
     /// "Today", "Yesterday", "Last week"…
     Date,
     Month,
+    /// "Favorites" and "Recent", only on the Home page.
+    Home,
 }
 
 impl GroupBy {
@@ -266,6 +295,7 @@ impl GroupBy {
             Self::None => "No groups",
             Self::Date => "Date modified",
             Self::Month => "Month",
+            Self::Home => "Favorites and recent",
         }
     }
 }
@@ -354,14 +384,14 @@ impl ViewParams {
 }
 
 /// Space separated words must all match. A word with `*` or `?` must match the whole name.
-struct Filter(Vec<String>);
+pub struct Filter(Vec<String>);
 
 impl Filter {
-    fn new(text: &str) -> Self {
+    pub fn new(text: &str) -> Self {
         Self(text.to_lowercase().split_whitespace().map(String::from).collect())
     }
 
-    fn matches(&self, lower_name: &str) -> bool {
+    pub fn matches(&self, lower_name: &str) -> bool {
         self.0.iter().all(|word| {
             if word.contains(['*', '?']) {
                 glob(word.as_bytes(), lower_name.as_bytes())
@@ -421,10 +451,11 @@ pub struct View {
 /// The group of every item, by its number. Empty without groups.
 fn group_keys(folder: &Folder, group: GroupBy) -> Vec<u32> {
     let keys = |key: &(dyn Fn(u64) -> u32 + Sync)| {
-        folder.all_ids().into_par_iter().with_min_len(1024).map(|id| key(folder.entry(id).modified)).collect()
+        folder.all_ids().into_par_iter().with_min_len(1024).map(|id| key(folder.entry(id).date)).collect()
     };
     match group {
         GroupBy::None => Vec::new(),
+        GroupBy::Home => folder.all_ids().map(|id| u32::from((id as usize) < folder.favorites)).collect(),
         GroupBy::Date => {
             let dates = Dates::now();
             keys(&|time| dates.group(time))
@@ -438,6 +469,8 @@ fn group_keys(folder: &Folder, group: GroupBy) -> Vec<u32> {
 
 fn group_title(group: GroupBy, key: u32) -> String {
     match (group, key) {
+        (GroupBy::Home, 0) => "Recent".into(),
+        (GroupBy::Home, _) => "Favorites".into(),
         (GroupBy::Month, 0) => winfs::month_title((0, 0)),
         (GroupBy::Month, _) => winfs::month_title((((key - 1) / 12) as u16, ((key - 1) % 12 + 1) as u16)),
         _ => dates::title(key).into(),
@@ -494,7 +527,7 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
 
     let keys = group_keys(folder, params.group);
     // The newest group is on top, unless the oldest files are wanted first.
-    let oldest_first = params.sort == SortBy::Modified && !params.descending;
+    let oldest_first = params.sort == SortBy::Modified && !params.descending && params.group != GroupBy::Home;
     ids.par_sort_unstable_by(|&a, &b| {
         let by_group = match keys.is_empty() {
             true => Ordering::Equal,
@@ -507,7 +540,7 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
             SortBy::Name => by_name(),
             SortBy::Type => a.ext().cmp(b.ext()),
             SortBy::Size => a.size.cmp(&b.size),
-            SortBy::Modified => a.modified.cmp(&b.modified),
+            SortBy::Modified => a.date.cmp(&b.date),
         };
         let by_column = if params.descending { by_column.reverse() } else { by_column };
         // Folders stay on top in every order, or on top of their group.

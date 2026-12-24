@@ -104,9 +104,17 @@ fn main() -> eframe::Result {
                 }
                 _ => (paths, None),
             };
-            let options = Options { paths: start, settings_file, live_places: true, window };
+            let options = Options {
+                paths: start,
+                settings_file,
+                live_places: true,
+                window,
+                restore: true,
+                read_only: bench.is_some(),
+            };
             let files = FastFiles::new(&cc.egui_ctx, options);
             window::attach(window, files.shortcuts());
+            files.place_window();
             Ok(Box::new(App { files, bench }) as Box<dyn eframe::App>)
         };
         eframe::run_native("FastFiles", native_options(renderer), Box::new(create))

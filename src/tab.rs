@@ -5,12 +5,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::app::{Env, Msg};
 use crate::folder::{self, Folder, Group, GroupBy, ItemId, LoadStats, Loaded, SortBy, View, ViewParams};
 use crate::pages::Page;
-use crate::{gallery, winfs};
+use crate::search::{self, Search};
+use crate::{gallery, home, winfs};
 
 /// Whether the folder needs a user name and password.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,14 +32,24 @@ pub enum Place {
     Folder,
     Downloads,
     Gallery,
+    Home,
 }
 
-/// Sorting and groups, remembered for each `Place`.
-#[derive(Clone, Copy)]
-struct Look {
-    sort: SortBy,
-    descending: bool,
-    group: GroupBy,
+/// Sorting, groups, and list or grid. Remembered for each `Place`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Look {
+    pub sort: SortBy,
+    pub descending: bool,
+    pub group: GroupBy,
+    pub grid: bool,
+}
+
+impl Look {
+    pub const FOLDERS: Self = Self { sort: SortBy::Name, descending: false, group: GroupBy::None, grid: false };
+    /// The newest on top, like Windows.
+    pub const DOWNLOADS: Self = Self { sort: SortBy::Modified, descending: true, group: GroupBy::Date, grid: false };
+    pub const GALLERY: Self = Self { sort: SortBy::Modified, descending: true, group: GroupBy::Month, grid: true };
+    pub const HOME: Self = Self { sort: SortBy::Modified, descending: true, group: GroupBy::Home, grid: false };
 }
 
 /// How new tabs show things. Shared, so that a choice also counts for later tabs.
@@ -44,8 +57,12 @@ struct Look {
 pub struct Defaults {
     /// As a path key.
     pub downloads: Option<String>,
-    pub group_downloads: GroupBy,
-    pub group_folders: GroupBy,
+    /// In the order of `Place`.
+    pub looks: [Look; 4],
+    /// Files that are favorites inside FastFiles.
+    pub favorites: Vec<PathBuf>,
+    pub show_hidden: bool,
+    pub sequences: bool,
 }
 
 /// A name that is being changed in the list.
@@ -111,9 +128,11 @@ pub struct Tab {
     /// The kind of folder that is open.
     pub place: Place,
     /// Of the places in the order of `Place`. That of `place` is in `params`.
-    looks: [Look; 3],
-    /// Grid or list in the other kind: the Gallery, or everything else.
-    other_grid: bool,
+    looks: [Look; 4],
+    /// Subfolders are searched, or were.
+    pub search: Option<Search>,
+    /// Restored from the last run, and not loaded before it is looked at.
+    pub asleep: bool,
     /// Items per row in the last drawn frame, for the arrow keys.
     pub columns: usize,
     /// Rows that fit on screen in the last drawn frame, for Page Up/Down.
@@ -129,13 +148,15 @@ fn drop_later<T: Send + 'static>(value: T) {
 
 impl Tab {
     pub fn new(id: u64, path: PathBuf, env: &Env) -> Self {
+        let mut tab = Self::asleep(id, path, env);
+        tab.start_load(env);
+        tab
+    }
+
+    /// A tab that loads nothing until `refresh`.
+    pub fn asleep(id: u64, path: PathBuf, env: &Env) -> Self {
         let defaults = env.defaults();
-        let newest = Look { sort: SortBy::Modified, descending: true, group: GroupBy::Month };
-        let looks = [
-            Look { sort: SortBy::Name, descending: false, group: defaults.group_folders },
-            Look { group: defaults.group_downloads, ..newest },
-            newest,
-        ];
+        let looks = defaults.looks;
         let mut tab = Self {
             id,
             path: path.clone(),
@@ -144,7 +165,11 @@ impl Tab {
             folder: Arc::default(),
             order: Vec::new(),
             groups: Vec::new(),
-            params: ViewParams::default(),
+            params: ViewParams {
+                show_hidden: defaults.show_hidden,
+                group_sequences: defaults.sequences,
+                ..ViewParams::default()
+            },
             cursor: None,
             selection: HashSet::new(),
             selected_size: 0,
@@ -173,38 +198,41 @@ impl Tab {
             grid: false,
             place: Place::Folder,
             looks,
-            other_grid: true,
+            search: None,
+            asleep: true,
             columns: 1,
             page: 1,
             force_scroll: None,
         };
-        tab.params.group = looks[0].group;
+        tab.set_look(looks[0]);
         tab.choose_look(env);
-        tab.start_load(env);
         tab
+    }
+
+    pub fn look(&self) -> Look {
+        let params = &self.params;
+        Look { sort: params.sort, descending: params.descending, group: params.group, grid: self.grid }
+    }
+
+    fn set_look(&mut self, look: Look) {
+        (self.params.sort, self.params.descending) = (look.sort, look.descending);
+        (self.params.group, self.grid) = (look.group, look.grid);
     }
 
     /// The Gallery and Downloads start with the newest on top. What is changed there
     /// or in the other folders is remembered for each.
     fn choose_look(&mut self, env: &Env) {
-        let place = if Page::of(&self.path) == Some(Page::Gallery) {
-            Place::Gallery
-        } else if env.defaults().downloads == Some(winfs::path_key(&self.path)) {
-            Place::Downloads
-        } else {
-            Place::Folder
+        let place = match Page::of(&self.path) {
+            Some(Page::Gallery) => Place::Gallery,
+            Some(Page::Home) => Place::Home,
+            _ if env.defaults().downloads == Some(winfs::path_key(&self.path)) => Place::Downloads,
+            _ => Place::Folder,
         };
         if place == self.place {
             return;
         }
-        let params = &mut self.params;
-        self.looks[self.place as usize] =
-            Look { sort: params.sort, descending: params.descending, group: params.group };
-        let look = self.looks[place as usize];
-        (params.sort, params.descending, params.group) = (look.sort, look.descending, look.group);
-        if (place == Place::Gallery) != (self.place == Place::Gallery) {
-            std::mem::swap(&mut self.grid, &mut self.other_grid);
-        }
+        self.looks[self.place as usize] = self.look();
+        self.set_look(self.looks[place as usize]);
         self.place = place;
     }
 
@@ -395,6 +423,7 @@ impl Tab {
         self.device = None;
         self.params.filter.clear();
         self.params.kind = None;
+        self.search = None;
         self.rename = None;
         self.rename_next = false;
         self.quiet = false;
@@ -413,10 +442,43 @@ impl Tab {
         self.start_load(env);
     }
 
+    /// Also looks through all folders inside this one for the current filter.
+    pub fn search_subfolders(&mut self, env: &Env) {
+        if self.can_search() {
+            self.search = Some(Search::default());
+            self.quiet = false;
+            self.start_load(env);
+        }
+    }
+
+    pub fn can_search(&self) -> bool {
+        Page::of(&self.path).is_none() && self.error.is_none() && !self.params.filter.trim().is_empty()
+    }
+
+    /// Ends the search and keeps what it has found.
+    pub fn stop_search(&self) {
+        if let Some(search) = &self.search {
+            search.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether subfolders are being searched right now.
+    pub fn searching(&self) -> bool {
+        self.search.is_some() && self.loading
+    }
+
+    /// Shows this item as soon as its folder is open.
+    pub fn locate(&mut self, file: &Path, env: &Env) {
+        let Some(dir) = winfs::parent(file) else { return };
+        self.navigate(dir, env);
+        self.select_later([folder_label(file)]);
+    }
+
     fn start_load(&mut self, env: &Env) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         self.load_gen += 1;
+        self.asleep = false;
         self.loading = true;
         self.error = None;
         self.login = Login::No;
@@ -433,14 +495,26 @@ impl Tab {
         let (tab, load_gen) = (self.id, self.load_gen);
         let (path, params) = (self.path.clone(), self.params.clone());
         let (cancel, env) = (self.cancel.clone(), env.clone());
+        if self.search.is_some() {
+            self.search = Some(Search::default());
+        }
+        let search = self.search.clone();
         std::thread::spawn(move || {
             let on_partial = |partial| {
                 env.send(Msg::Folder { tab, load_gen, result: Ok(partial) });
             };
-            let result = if Page::of(&path) == Some(Page::Gallery) {
-                gallery::load(&params, &cancel, on_partial)
-            } else {
-                folder::load(&path, &params, &cancel, on_partial)
+            let result = match (Page::of(&path), &search) {
+                (Some(Page::Gallery), _) => gallery::load(&params, &cancel, on_partial),
+                (Some(_), _) => home::load(env.defaults().favorites, &params, on_partial),
+                (None, Some(search)) => {
+                    // More letters may follow.
+                    std::thread::sleep(Duration::from_millis(150));
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    search::load(&path, &params, &cancel, search, on_partial)
+                }
+                (None, None) => folder::load(&path, &params, &cancel, on_partial),
             };
             if !cancel.load(Ordering::Relaxed) {
                 let real = result.is_ok() && Page::of(&path).is_none();
@@ -519,6 +593,17 @@ impl Tab {
 
     /// Sorts and filters again in the background after `params` changed.
     pub fn update_view(&mut self, env: &Env) {
+        if self.search.is_some() {
+            let (new, old) = (&self.params, &self.load_params);
+            if new.filter.trim().is_empty() {
+                // Back to the folder itself.
+                self.search = None;
+            }
+            if new.filter != old.filter || new.show_hidden != old.show_hidden {
+                self.quiet = false;
+                return self.start_load(env);
+            }
+        }
         self.view_gen += 1;
         let (tab, view_gen) = (self.id, self.view_gen);
         self.latest_view.store(view_gen, Ordering::Relaxed);

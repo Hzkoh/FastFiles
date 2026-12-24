@@ -1,5 +1,6 @@
-//! The "This PC" and "Network" pages.
+//! The "Home", "This PC" and "Network" pages.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,16 +24,18 @@ use crate::{menu, theme, winfs};
 pub enum Page {
     ThisPc,
     Network,
-    /// Photos and videos. Drawn like a folder, unlike the other two.
+    /// Photos and videos. Drawn like a folder, unlike the two above.
     Gallery,
+    /// Quick access, and below it favorites and recent files, like in a folder.
+    Home,
 }
 
 impl Page {
-    const ALL: [Self; 3] = [Self::ThisPc, Self::Network, Self::Gallery];
+    const ALL: [Self; 4] = [Self::ThisPc, Self::Network, Self::Gallery, Self::Home];
 
     /// Pages that show cards instead of files.
     pub fn of_cards(path: &Path) -> Option<Self> {
-        Self::of(path).filter(|page| *page != Self::Gallery)
+        Self::of(path).filter(|page| matches!(page, Self::ThisPc | Self::Network))
     }
 
     pub fn title(self) -> &'static str {
@@ -40,6 +43,7 @@ impl Page {
             Self::ThisPc => "This PC",
             Self::Network => "Network",
             Self::Gallery => "Gallery",
+            Self::Home => "Home",
         }
     }
 
@@ -48,6 +52,7 @@ impl Page {
             Self::ThisPc => "::ThisPC".into(),
             Self::Network => "::Network".into(),
             Self::Gallery => "::Gallery".into(),
+            Self::Home => "::Home".into(),
         }
     }
 
@@ -57,6 +62,7 @@ impl Page {
             "::ThisPC" => Some(Self::ThisPc),
             "::Network" => Some(Self::Network),
             "::Gallery" => Some(Self::Gallery),
+            "::Home" => Some(Self::Home),
             _ => None,
         }
     }
@@ -96,10 +102,14 @@ fn message(ui: &mut Ui, text: &str) {
     ui.weak(text);
 }
 
+fn card_columns(width: f32, min_width: f32) -> usize {
+    (((width + GAP) / (min_width + GAP)) as usize).max(1)
+}
+
 /// Lays cards of one size out in rows that fill the width.
 fn cards(ui: &mut Ui, count: usize, min_width: f32, height: f32, mut draw: impl FnMut(&mut Ui, usize, Rect)) {
     let width = ui.available_width();
-    let columns = (((width + GAP) / (min_width + GAP)) as usize).max(1);
+    let columns = card_columns(width, min_width);
     let card = ((width + GAP) / columns as f32 - GAP).min(min_width * 1.45);
     let rows = count.div_ceil(columns);
     let size = vec2(width, rows as f32 * (height + GAP));
@@ -188,6 +198,67 @@ fn page_area(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
             });
         });
     });
+}
+
+/// The cards on top of the Home page. The files below them scroll along.
+pub struct QuickAccess<'a> {
+    pub places: Vec<Drive>,
+    pub pinned: &'a HashSet<String>,
+    /// Shown below when there are no files.
+    pub message: &'a str,
+}
+
+impl QuickAccess<'_> {
+    const WIDTH: f32 = 220.0;
+    const CARD: f32 = 60.0;
+    const TITLE: f32 = 44.0;
+    const MESSAGE: f32 = 60.0;
+
+    pub fn filter(places: Vec<Drive>, filter: &str) -> Vec<Drive> {
+        places.into_iter().filter(|p| matches(&p.label, filter)).collect()
+    }
+
+    pub fn height(&self, width: f32) -> f32 {
+        let cards = match self.places.len() {
+            0 => 0.0,
+            n => {
+                let rows = n.div_ceil(card_columns(width - 2.0 * MARGIN, Self::WIDTH));
+                Self::TITLE + rows as f32 * (Self::CARD + GAP)
+            }
+        };
+        cards + if self.message.is_empty() { 6.0 } else { Self::MESSAGE }
+    }
+
+    pub fn draw(&self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
+        if !self.message.is_empty() {
+            let (at, font) = (pos2(rect.center().x, rect.bottom() - 20.0), FontId::proportional(15.0));
+            ui.painter().text(at, Align2::CENTER_CENTER, self.message, font, theme::WEAK);
+        }
+        if self.places.is_empty() {
+            return;
+        }
+        let title = pos2(rect.left() + MARGIN, rect.top() + 24.0);
+        ui.painter().text(title, Align2::LEFT_CENTER, "Quick access", FontId::proportional(15.0), theme::TEXT);
+        let area = rect.with_min_y(rect.top() + Self::TITLE).shrink2(vec2(MARGIN, 0.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            cards(ui, self.places.len(), Self::WIDTH, Self::CARD, |ui, i, rect| {
+                let place = &self.places[i];
+                let above = winfs::parent(&place.path).map(|p| p.to_string_lossy().into_owned());
+                let icon = if place.icon == Icon::Folder { icons::folder(ui, &place.path) } else { place.icon };
+                let card = Card {
+                    id: &place.key,
+                    title: &place.label,
+                    note: above.as_deref().unwrap_or_default(),
+                    icon,
+                    icon_size: 36.0,
+                    offline: place.offline,
+                    selected: false,
+                    space: None,
+                };
+                open_on_click(&card.draw(ui, rect), &place.path, self.pinned.contains(&place.key), actions);
+            });
+        });
+    }
 }
 
 pub fn this_pc(

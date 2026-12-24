@@ -15,6 +15,7 @@ use crate::folder::{Entry, Folder, ItemId, SortBy};
 use crate::glyphs::{self, Glyph};
 use crate::icons::{self, Icon};
 use crate::menu::{self, Ability};
+use crate::pages::QuickAccess;
 use crate::tab::Tab;
 use crate::theme;
 use crate::thumbs::{self, IconOf, Key, Thumbs};
@@ -65,6 +66,16 @@ fn type_label(folder: &Folder, id: ItemId) -> String {
     }
 }
 
+/// Which folder a file from somewhere else is in, as seen from the open one.
+fn place_label(folder: &Folder, id: ItemId) -> String {
+    let dir = folder.dir_of(folder.entry(id));
+    match dir.strip_prefix(&folder.path) {
+        Ok(below) if below.as_os_str().is_empty() => "This folder".into(),
+        Ok(below) => below.to_string_lossy().into_owned(),
+        Err(_) => crate::tab::folder_label(dir),
+    }
+}
+
 /// "287 frames" and, when some are absent, "4 missing".
 fn frame_labels(folder: &Folder, id: ItemId) -> Option<(String, Option<String>)> {
     let found = &folder.sequence(id)?.found;
@@ -97,7 +108,11 @@ pub struct Around<'a> {
     pub pinned: &'a HashSet<String>,
     /// Files that were cut are drawn fainter.
     pub cut: &'a HashSet<String>,
+    /// Path keys of the favorites of FastFiles.
+    pub favorites: &'a HashSet<String>,
     pub can: Ability,
+    /// What is drawn above the items, on the Home page.
+    pub top: Option<&'a QuickAccess<'a>>,
 }
 
 impl Around<'_> {
@@ -141,7 +156,11 @@ fn item_input(
     if response.middle_clicked() && is_dir {
         actions.push(Action::NewTab(tab.folder.open_path(id)));
     }
-    response.context_menu(|ui| menu::for_items(ui, tab, id, around.pinned, around.can, actions));
+    response.context_menu(|ui| menu::for_items(ui, tab, id, around, actions));
+    if tab.folder.is_collection() {
+        // The same name can be in many folders.
+        return response.on_hover_text(tab.folder.open_path(id).to_string_lossy());
+    }
     response
 }
 
@@ -170,7 +189,9 @@ impl Columns {
 pub fn list(ui: &mut Ui, tab: &mut Tab, thumbs: &mut Thumbs, around: Around, actions: &mut Vec<Action>) {
     let bar = ui.spacing().scroll.allocated_width();
     let columns = Columns::new(ui.max_rect().left(), ui.available_width() - bar);
-    header(ui, tab, &columns, actions);
+    if around.top.is_none() {
+        header(ui, tab, &columns, actions);
+    }
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let mut area = ScrollArea::vertical()
@@ -182,10 +203,11 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, thumbs: &mut Thumbs, around: Around, act
     area.show_viewport(ui, |ui, view| {
         let (top, left) = (ui.max_rect().top(), ui.max_rect().left());
         let width = ui.available_width();
-        let lines = Lines::new(tab, 1, ROW, 34.0);
+        let lines = Lines::new(tab, 1, ROW, 34.0, around.top.map_or(0.0, |t| t.height(width)));
         ui.set_height(lines.height);
         let row_rect = |i: usize| Rect::from_min_size(pos2(left, top + lines.place(i).0), vec2(width, ROW));
         background(ui, tab, around, actions);
+        lines.draw_top(ui, view, Rect::from_min_size(pos2(left, top), vec2(width, 0.0)), around, actions);
         scroll_to_cursor(ui, tab, row_rect);
 
         tab.columns = 1;
@@ -296,6 +318,11 @@ fn scroll_to_cursor(ui: &Ui, tab: &mut Tab, rect_of: impl Fn(usize) -> Rect) {
     }
 }
 
+/// What `Entry::date` means here.
+fn date_label(tab: &Tab) -> &'static str {
+    if tab.place == crate::tab::Place::Gallery { "Date" } else { SortBy::Modified.label() }
+}
+
 fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEADER), Sense::hover());
@@ -317,7 +344,8 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
         } else {
             (left + PAD, Align2::LEFT_CENTER)
         };
-        let text = format!("{}{arrow}", sort.label());
+        let label = if sort == SortBy::Modified { date_label(tab) } else { sort.label() };
+        let text = format!("{label}{arrow}");
         let font = FontId::proportional(12.5);
         ui.painter().text(pos2(x, rect.center().y), align, text, font, color);
         if response.clicked() {
@@ -325,12 +353,16 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
         }
     };
     cell(SortBy::Name, columns.name, false);
-    if let Some(kind) = columns.kind {
+    if let Some(kind) = columns.kind.filter(|_| !tab.folder.is_collection()) {
         cell(SortBy::Type, kind, false);
     }
     cell(SortBy::Size, columns.size, true);
     if let Some(modified) = columns.modified {
         cell(SortBy::Modified, modified, false);
+    }
+    if let Some((left, _)) = columns.kind.filter(|_| tab.folder.is_collection()) {
+        let at = pos2(left + PAD, rect.center().y);
+        ui.painter().text(at, Align2::LEFT_CENTER, "Folder", FontId::proportional(12.5), theme::WEAK);
     }
     ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
 }
@@ -369,14 +401,14 @@ fn list_row(
     text_elided(ui, left + 26.0, y, right - left - 26.0, &entry.name, 13.5, color);
 
     if let Some((left, right)) = columns.kind {
-        let text = type_label(folder, id);
+        let text = if folder.is_collection() { place_label(folder, id) } else { type_label(folder, id) };
         text_elided(ui, left + PAD, y, right - left - PAD, &text, 12.5, theme::WEAK);
     }
     if !entry.is_dir() {
         text_right(ui, columns.size.1 - 10.0, y, &format_size(entry.size), theme::WEAK);
     }
     if let Some((left, right)) = columns.modified {
-        let text = format_time(entry.modified);
+        let text = format_time(entry.date);
         text_elided(ui, left + PAD, y, right - left - PAD, &text, 12.5, theme::WEAK);
     }
 }
@@ -496,12 +528,13 @@ struct Lines {
 }
 
 impl Lines {
-    fn new(tab: &Tab, columns: usize, line: f32, heading: f32) -> Self {
+    /// The first line is `top` below the start.
+    fn new(tab: &Tab, columns: usize, line: f32, heading: f32, top: f32) -> Self {
         let (starts, heading) = match tab.groups.is_empty() {
             true => (vec![0], 0.0),
             false => (tab.groups.iter().map(|g| g.start).collect(), heading),
         };
-        let mut height = 0.0;
+        let mut height = top;
         let sections = (0..starts.len())
             .map(|i| {
                 let (start, end) = (starts[i], starts.get(i + 1).copied().unwrap_or(tab.order.len()));
@@ -529,6 +562,16 @@ impl Lines {
             visible.extend(first..last);
         }
         visible
+    }
+
+    /// Draws what is above the first line.
+    fn draw_top(&self, ui: &mut Ui, view: Rect, area: Rect, around: Around, actions: &mut Vec<Action>) {
+        if let Some(top) = around.top {
+            let height = self.sections.first().map_or(0.0, |s| s.top);
+            if view.top() < height {
+                top.draw(ui, area.with_max_y(area.top() + height), actions);
+            }
+        }
     }
 
     /// Draws the headings. A click opens or closes the group.
@@ -585,18 +628,19 @@ pub fn grid(
     area.show_viewport(ui, |ui, view| {
         let (top, left) = (ui.max_rect().top(), ui.max_rect().left() + GAP);
         let columns = (((ui.available_width() - GAP) / cell.x) as usize).max(1);
-        let lines = Lines::new(tab, columns, cell.y, 40.0);
+        let lines = Lines::new(tab, columns, cell.y, 40.0, around.top.map_or(0.0, |t| t.height(ui.available_width())));
         ui.set_height(lines.height);
         let tile_rect = |i: usize| {
             let (y, column) = lines.place(i);
             Rect::from_min_size(pos2(left + column as f32 * cell.x, top + y), cell - vec2(GAP, 2.0))
         };
         background(ui, tab, around, actions);
+        let area = Rect::from_min_size(ui.max_rect().min, vec2(ui.available_width(), 0.0));
+        lines.draw_top(ui, view, area, around, actions);
         scroll_to_cursor(ui, tab, tile_rect);
 
         tab.columns = columns;
         tab.page = ((view.height() / cell.y) as usize).max(1) * columns;
-        let area = Rect::from_min_size(ui.max_rect().min, vec2(ui.available_width(), 0.0));
         lines.headings(ui, tab, view, area, around, actions);
         let visible = lines.visible(view);
         for i in visible.iter().copied() {
@@ -680,6 +724,10 @@ pub fn details(ui: &mut Ui, tab: &Tab, thumbs: &mut Thumbs) {
             fact("Size", format_size(entry.size));
         }
         fact("Modified", format_time(entry.modified));
+        if entry.date != entry.modified && entry.date != 0 {
+            let name = if tab.place == crate::tab::Place::Gallery { "Taken" } else { "Opened" };
+            fact(name, format_time(entry.date));
+        }
         if folder.dir_of(entry) != folder.path {
             fact("Folder", crate::tab::folder_label(folder.dir_of(entry)));
         }

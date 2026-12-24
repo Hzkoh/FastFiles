@@ -15,7 +15,7 @@ use crate::glyphs::{self, Glyph};
 use crate::icons::{self, Icon};
 use crate::menu::{self, Ability, Command};
 use crate::pages::Page;
-use crate::tab::{Place, folder_label};
+use crate::tab::folder_label;
 use crate::{theme, views, window, winfs};
 
 pub const TITLE_BAR: f32 = 46.0;
@@ -290,6 +290,7 @@ impl FastFiles {
             Some(Page::ThisPc) => return Icon::ThisPc,
             Some(Page::Network) => return Icon::Network,
             Some(Page::Gallery) => return Icon::Gallery,
+            Some(Page::Home) => return Icon::Home,
             None => {}
         }
         self.sidebar.icon_of(path).unwrap_or_else(|| {
@@ -364,9 +365,15 @@ impl FastFiles {
                 changed = true;
             }
         }
-        response.on_hover_text("Finds names in this folder while you type. Subfolders are not searched.");
+        // An item that was picked with the arrow keys is opened instead.
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let deeper = enter && tab.search.is_none() && tab.selected_count() == 0;
+        response.on_hover_text("Finds names in this folder while you type. Press Enter to search subfolders too.");
         if changed {
             tab.update_view(&env);
+        }
+        if deeper {
+            tab.search_subfolders(&env);
         }
     }
 
@@ -467,12 +474,12 @@ impl FastFiles {
         let kind = tab.params.kind;
 
         let right_tools = |text: bool| {
-            let gallery = Page::of(&self.tabs[self.active].path) == Some(Page::Gallery);
+            let collection = Page::of(&self.tabs[self.active].path).is_some() || self.tabs[self.active].search.is_some();
             [
                 Tool {
                     tip: "Show numbered images as one item".into(),
                     text,
-                    enabled: can.files && !gallery,
+                    enabled: can.files && !collection,
                     on: sequences,
                     ..Tool::new(Glyph::Sequence, "Sequences")
                 },
@@ -553,6 +560,9 @@ impl FastFiles {
                 let tab = &mut self.tabs[self.active];
                 tab.params.group_sequences = !sequences;
                 tab.update_view(&env);
+                self.settings.data.sequences = !sequences;
+                env.change_defaults(|d| d.sequences = !sequences);
+                self.settings.save();
             }
             Some(3) => {
                 self.settings.data.details = !details;
@@ -668,22 +678,14 @@ impl FastFiles {
         if before != (tab.params.sort, tab.params.descending) {
             tab.update_view(&self.env);
         }
+        if Page::of(&tab.path) == Some(Page::Home) {
+            return;
+        }
         menu::divider(ui);
         menu::caption(ui, "Group by");
         for group in GroupBy::ALL {
             if menu::check(ui, group.label(), tab.params.group == group).clicked() {
                 tab.group_by(group, &self.env);
-                let settings = &mut self.settings.data;
-                match tab.place {
-                    Place::Folder => settings.group_folders = group,
-                    Place::Downloads => settings.group_downloads = group,
-                    // Always starts with months.
-                    Place::Gallery => {}
-                }
-                self.env.change_defaults(|d| {
-                    (d.group_folders, d.group_downloads) = (settings.group_folders, settings.group_downloads);
-                });
-                self.settings.save();
             }
         }
     }
@@ -707,7 +709,7 @@ impl FastFiles {
 
     fn view_menu(&mut self, ui: &mut Ui) {
         let env = self.env.clone();
-        let mut save = false;
+        let (mut save, mut resized) = (false, false);
         let settings = &mut self.settings.data;
         if menu::check(ui, "Sidebar", settings.sidebar).clicked() {
             settings.sidebar = !settings.sidebar;
@@ -738,13 +740,17 @@ impl FastFiles {
         if menu::check(ui, "Hidden files", tab.params.show_hidden).clicked() {
             tab.params.show_hidden = !tab.params.show_hidden;
             tab.update_view(&env);
+            settings.show_hidden = tab.params.show_hidden;
+            env.change_defaults(|d| d.show_hidden = settings.show_hidden);
+            save = true;
         }
         menu::divider(ui);
         menu::caption(ui, "Thumbnail size");
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.spacing_mut().slider_width = menu::WIDTH - 30.0;
-            ui.add(egui::Slider::new(&mut self.tile, 90.0..=260.0).show_value(false));
+            let slider = egui::Slider::new(&mut settings.tile, 90.0..=260.0).show_value(false);
+            resized = ui.add(slider).changed();
         });
         ui.add_space(6.0);
         if followed {
@@ -752,6 +758,8 @@ impl FastFiles {
         }
         if save || followed {
             self.settings.save();
+        } else if resized {
+            self.settings.save_later();
         }
     }
 }

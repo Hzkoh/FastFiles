@@ -15,16 +15,16 @@ use crate::fileops::{self, Job, NewKind, NoBin, Outcome, Undo};
 use crate::folder::{ItemId, Loaded, SortBy, View};
 use crate::menu::{Ability, Command};
 use crate::network::{Device, Group, Network};
-use crate::pages::{self, Page};
+use crate::pages::{self, Page, QuickAccess};
 use crate::places::{self, Kind, Place, Probe, Status};
 use crate::settings::Store;
 use crate::shell::{self, Chosen, Progress, Shared, Sharing};
 use crate::sidebar::{self, Sidebar, Source};
-use crate::tab::{self, Defaults, Login, Tab, folder_label};
+use crate::tab::{self, Defaults, Login, Look, Tab, folder_label};
 use crate::thumbs::Thumbs;
 use crate::views::{self, Around, format_count};
 use crate::window::{self, Shortcut};
-use crate::{clipboard, devices, icons, theme, toolbar, winfs};
+use crate::{clipboard, devices, icons, search, theme, toolbar, winfs};
 
 /// Results of background work, sent to the UI thread.
 pub enum Msg {
@@ -100,6 +100,12 @@ pub enum Action {
     Rename(PathBuf, String),
     Pin(PathBuf),
     Unpin(PathBuf),
+    /// Add this file to the favorites of FastFiles, or take it out.
+    Favorite(PathBuf, bool),
+    /// Open the folder that holds this file.
+    Locate(PathBuf),
+    SearchSubfolders,
+    ClearSearch,
     SaveSettings,
     OpenWeb(String),
     SignIn(PathBuf),
@@ -113,6 +119,10 @@ pub struct Options {
     pub live_places: bool,
     /// Window handle, which the login window belongs to.
     pub window: isize,
+    /// Without folders in `paths`: open the window and the tabs of the last run.
+    pub restore: bool,
+    /// Never change the settings file, for the benchmark.
+    pub read_only: bool,
 }
 
 pub struct FastFiles {
@@ -128,8 +138,11 @@ pub struct FastFiles {
     window: isize,
     focused: bool,
     looked: Instant,
+    /// Whether the tabs of this window are those to open next time.
+    remember_tabs: bool,
+    /// The tab, its kind of folder and its look in the last frame.
+    seen: Option<(u64, tab::Place, Look)>,
     pub(crate) thumbs: Thumbs,
-    pub(crate) tile: f32,
     /// The tab that is being dragged, and where in it the mouse holds it.
     pub(crate) drag_tab: Option<(u64, f32)>,
     /// Text of the address bar while it is being edited.
@@ -146,6 +159,8 @@ pub struct FastFiles {
     notice: Option<(String, Instant)>,
     /// Files that were cut, as path keys, while the clipboard has this number.
     pub(crate) cut: (HashSet<String>, u32),
+    /// Path keys of the favorites in the settings.
+    favorites: HashSet<String>,
     /// Turned off in tests, so they never start other programs.
     pub(crate) launch_files: bool,
 }
@@ -157,20 +172,27 @@ pub(crate) struct Confirm {
     reason: Option<NoBin>,
 }
 
+/// Where new tabs start.
 pub fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from)
+    Page::Home.path()
 }
 
 impl FastFiles {
     pub fn new(ctx: &egui::Context, options: Options) -> Self {
         theme::apply(ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
-        let settings = Store::open(options.settings_file);
+        let mut settings = Store::open(options.settings_file);
+        if options.read_only {
+            settings.forget();
+        }
         let defaults = Defaults {
             downloads: options.live_places.then(places::downloads).flatten().map(|p| winfs::path_key(&p)),
-            group_downloads: settings.data.group_downloads,
-            group_folders: settings.data.group_folders,
+            looks: [settings.data.folders, settings.data.downloads, settings.data.gallery, settings.data.home],
+            favorites: settings.data.favorites.clone(),
+            show_hidden: settings.data.show_hidden,
+            sequences: settings.data.sequences,
         };
+        let favorites = settings.data.favorites.iter().map(|p| winfs::path_key(p)).collect();
         let env = Env { ctx: ctx.clone(), tx, defaults: Arc::new(Mutex::new(defaults)) };
         let mut sidebar = Sidebar::new(options.live_places);
         sidebar.load(&settings.data, &env);
@@ -195,8 +217,9 @@ impl FastFiles {
             window: options.window,
             focused: true,
             looked: Instant::now(),
+            remember_tabs: options.restore && options.paths.is_empty(),
+            seen: None,
             thumbs,
-            tile: 150.0,
             drag_tab: None,
             address: None,
             focus_address: false,
@@ -207,17 +230,86 @@ impl FastFiles {
             sharing: None,
             notice: None,
             cut: Default::default(),
+            favorites,
             launch_files: true,
             env,
         };
-        let paths = if options.paths.is_empty() { vec![home()] } else { options.paths };
-        for path in paths {
+        for path in options.paths {
             app.add_tab(path);
         }
         app.active = 0;
+        if app.remember_tabs {
+            app.restore();
+        }
+        if app.tabs.is_empty() {
+            app.add_tab(home());
+        }
         app.sidebar.rebuild(&app.settings.data);
         app.reveal();
         app
+    }
+
+    /// Puts the window back where it was in the last run. Its own title bar must be
+    /// in place already, because that changes the size.
+    pub fn place_window(&self) {
+        if let Some(place) = self.settings.data.window.filter(|_| self.remember_tabs) {
+            window::place(self.window, place);
+            if place.maximized {
+                self.env.ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
+    }
+
+    /// The tabs of the last run. Only the tab in front is loaded, and
+    /// not even that if it would start Linux.
+    fn restore(&mut self) {
+        for path in self.settings.data.tabs.clone() {
+            self.tabs.push(Tab::asleep(self.next_tab, path, &self.env));
+            self.next_tab += 1;
+        }
+        self.active = self.settings.data.active_tab.min(self.tabs.len().saturating_sub(1));
+        let env = self.env.clone();
+        if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| !winfs::is_wsl(&t.path)) {
+            tab.refresh(&env);
+        }
+    }
+
+    /// Notes what has changed since the last frame, for the next run.
+    fn remember(&mut self) {
+        let data = &mut self.settings.data;
+        let tab = &self.tabs[self.active];
+        let now = (tab.id, tab.place, tab.look());
+        let mut changed = false;
+        let before = self.seen.replace(now);
+        if before.is_some_and(|b| (b.0, b.1) == (now.0, now.1) && b.2 != now.2) {
+            let look = match tab.place {
+                tab::Place::Folder => &mut data.folders,
+                tab::Place::Downloads => &mut data.downloads,
+                tab::Place::Gallery => &mut data.gallery,
+                tab::Place::Home => &mut data.home,
+            };
+            *look = now.2;
+            self.env.change_defaults(|d| d.looks[tab.place as usize] = now.2);
+            changed = true;
+        }
+        if self.remember_tabs {
+            if !self.tabs.iter().map(|t| &t.path).eq(&data.tabs) || data.active_tab != self.active {
+                data.tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
+                data.active_tab = self.active;
+                changed = true;
+            }
+            let place = window::placement(self.window);
+            if place.is_some() && place != data.window {
+                data.window = place;
+                changed = true;
+            }
+        }
+        if changed {
+            self.settings.save_later();
+        }
+        if let Some(left) = self.settings.save_if_due() {
+            self.env.ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
     }
 
     #[cfg(test)]
@@ -236,12 +328,8 @@ impl FastFiles {
     }
 
     fn add_tab(&mut self, path: PathBuf) {
-        let mut tab = Tab::new(self.next_tab, path, &self.env);
+        self.tabs.push(Tab::new(self.next_tab, path, &self.env));
         self.next_tab += 1;
-        if let Some(current) = self.tabs.get(self.active) {
-            tab.grid = current.grid;
-        }
-        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
     }
 
@@ -303,6 +391,10 @@ impl FastFiles {
     fn select_tab(&mut self, index: usize) {
         self.active = index;
         self.address = None;
+        let env = self.env.clone();
+        if self.tab().asleep {
+            self.tab().refresh(&env);
+        }
         self.reveal();
     }
 
@@ -413,7 +505,7 @@ impl FastFiles {
         let server = winfs::server_of(&tab.path).is_some();
         let (any_folder, any_sequence) = tab.selected_kinds();
         Ability {
-            place: files && page.is_none() && !server,
+            place: files && page.is_none() && !server && tab.search.is_none(),
             files,
             fixed: server,
             selected: tab.selected_count(),
@@ -469,8 +561,13 @@ impl FastFiles {
         let env = self.env.clone();
         for dir in dirs {
             let key = winfs::path_key(dir);
+            // Results of a search below this folder may have changed as well.
+            let inside = |t: &&mut Tab| t.search.is_some() && winfs::trail(dir).contains(&t.path);
+            for tab in self.tabs.iter_mut().filter(inside) {
+                tab.refresh(&env);
+            }
             for tab in &mut self.tabs {
-                if winfs::path_key(&tab.path) != key {
+                if tab.asleep || tab.search.is_some() || winfs::path_key(&tab.path) != key {
                     continue;
                 }
                 let here = |path: &&PathBuf| winfs::parent(path).is_some_and(|p| winfs::path_key(&p) == key);
@@ -484,7 +581,8 @@ impl FastFiles {
             self.sidebar.reload(dir, &env);
         }
         if !dirs.is_empty() {
-            for tab in self.tabs.iter_mut().filter(|t| Page::of(&t.path) == Some(Page::Gallery)) {
+            let gallery = |t: &&mut Tab| !t.asleep && matches!(Page::of(&t.path), Some(Page::Gallery | Page::Home));
+            for tab in self.tabs.iter_mut().filter(gallery) {
                 tab.refresh(&env);
             }
         }
@@ -643,6 +741,7 @@ impl FastFiles {
                     if index < self.active || self.active == self.tabs.len() {
                         self.active -= 1;
                     }
+                    self.select_tab(self.active);
                 }
             }
             Action::Open(id) => self.open(id),
@@ -664,7 +763,7 @@ impl FastFiles {
                 match Page::of(&path) {
                     Some(Page::Network) => self.sidebar.ask(Source::Computers, &env),
                     Some(Page::ThisPc) => self.sidebar.ask(Source::Media, &env),
-                    Some(Page::Gallery) | None => {}
+                    Some(Page::Gallery | Page::Home) | None => {}
                 }
             }
             Action::Do(command) => self.command(command),
@@ -676,6 +775,25 @@ impl FastFiles {
             Action::Unpin(path) => {
                 self.sidebar.unpin(&path, &mut self.settings.data);
                 self.settings.save();
+            }
+            Action::Favorite(path, add) => {
+                let (key, data) = (winfs::path_key(&path), &mut self.settings.data);
+                data.favorites.retain(|p| winfs::path_key(p) != key);
+                if add {
+                    data.favorites.push(path);
+                }
+                self.favorites = data.favorites.iter().map(|p| winfs::path_key(p)).collect();
+                env.change_defaults(|d| d.favorites = data.favorites.clone());
+                self.settings.save();
+                for tab in self.tabs.iter_mut().filter(|t| !t.asleep && Page::of(&t.path) == Some(Page::Home)) {
+                    tab.refresh(&env);
+                }
+            }
+            Action::Locate(file) => self.tab().locate(&file, &env),
+            Action::SearchSubfolders => self.tab().search_subfolders(&env),
+            Action::ClearSearch => {
+                self.tab().params.filter.clear();
+                self.tab().update_view(&env);
             }
             Action::SaveSettings => self.settings.save(),
             Action::SignIn(path) => self.sign_in(path),
@@ -777,6 +895,7 @@ impl FastFiles {
         for action in actions {
             self.act(action);
         }
+        self.remember();
     }
 
     fn selected_device(&self, page: Page) -> Option<(&Device, bool)> {
@@ -787,7 +906,7 @@ impl FastFiles {
                 let device = self.media.iter().find(|d| d.id == *id)?;
                 Some((self.network.like(device).unwrap_or(device), false))
             }
-            Page::Gallery => None,
+            Page::Gallery | Page::Home => None,
         }
     }
 
@@ -804,7 +923,9 @@ impl FastFiles {
         let env = self.env.clone();
         let tab = self.tab();
         // Other programs may have changed the files in the meantime.
-        if returned && !tab.loading && tab.error.is_none() && Page::of(&tab.path).is_none() {
+        let page = Page::of(&tab.path);
+        let can_change = page.is_none() || page == Some(Page::Home);
+        if returned && !tab.loading && !tab.asleep && tab.error.is_none() && can_change && tab.search.is_none() {
             tab.refresh(&env);
         }
     }
@@ -864,7 +985,7 @@ impl FastFiles {
                 Page::Network => {
                     pages::network(ui, &self.network, &self.sidebar, selected, filter, actions);
                 }
-                Page::Gallery => {}
+                Page::Gallery | Page::Home => {}
             };
         }
         if let Some(error) = &tab.error {
@@ -883,15 +1004,48 @@ impl FastFiles {
             }
             return;
         }
-        let around = Around { pinned: &self.sidebar.pinned, cut: &self.cut.0, can };
-        if tab.order.is_empty() && tab.groups.is_empty() {
+        if tab.asleep {
+            // Restored from the last run. Linux only starts when it is asked for.
+            message(ui, "Linux is not started yet");
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                if ui.button("Open").clicked() {
+                    actions.push(Action::Refresh);
+                }
+            });
+            return;
+        }
+        search_bar(ui, tab, actions);
+        let mut around = Around {
+            pinned: &self.sidebar.pinned,
+            cut: &self.cut.0,
+            favorites: &self.favorites,
+            can,
+            top: None,
+        };
+        let nothing = tab.order.is_empty() && tab.groups.is_empty();
+        let quick;
+        if tab.place == tab::Place::Home {
+            let places = self.sidebar.quick_cards(&self.settings.data);
+            quick = QuickAccess {
+                places: QuickAccess::filter(places, &tab.params.filter),
+                pinned: &self.sidebar.pinned,
+                message: match (nothing && !tab.loading, tab.params.is_filtered()) {
+                    (false, _) => "",
+                    (true, true) => "No files match the search or filter",
+                    (true, false) => "Files you open show up here",
+                },
+            };
+            around.top = Some(&quick);
+        }
+        if nothing && around.top.is_none() {
             views::background(ui, tab, around, actions);
             if tab.loading {
                 // Most folders load faster than this, so nothing flickers.
                 let wait = Duration::from_millis(150);
                 let waited = tab.started.elapsed();
                 if waited > wait {
-                    let text = sidebar::waiting_text(&tab.path, waited);
+                    let text = if tab.search.is_some() { "Nothing found yet" } else { sidebar::waiting_text(&tab.path, waited) };
                     message(ui, text);
                     if text == "Offline" {
                         ui.vertical_centered(|ui| ui.weak("No answer. This appears as soon as it responds, or press F5."));
@@ -910,7 +1064,7 @@ impl FastFiles {
             return;
         }
         if tab.grid {
-            views::grid(ui, tab, &mut self.thumbs, self.tile, around, actions);
+            views::grid(ui, tab, &mut self.thumbs, self.settings.data.tile, around, actions);
         } else {
             views::list(ui, tab, &mut self.thumbs, around, actions);
         }
@@ -1113,6 +1267,48 @@ impl FastFiles {
         ctx.memory_mut(|m| m.request_focus(id));
         set_cursor(ctx, id, end, end);
     }
+}
+
+/// Between the toolbar and the files while something is typed in the search box:
+/// offers to search subfolders, and shows how far that is.
+fn search_bar(ui: &mut Ui, tab: &Tab, actions: &mut Vec<Action>) {
+    if tab.search.is_none() && !tab.can_search() {
+        return;
+    }
+    let frame = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(14, 5));
+    Panel::top("search bar").frame(frame).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let button = |text| egui::Button::new(text).fill(theme::RAISED).corner_radius(6.0);
+            let Some(search) = &tab.search else {
+                ui.label(RichText::new("Showing matches in this folder only").color(theme::WEAK));
+                if ui.add(button("Search subfolders")).on_hover_text("Enter").clicked() {
+                    actions.push(Action::SearchSubfolders);
+                }
+                return;
+            };
+            let looked = search.looked.load(std::sync::atomic::Ordering::Relaxed);
+            let looked = if looked == 1 { "1 folder".into() } else { format!("{} folders", format_count(looked)) };
+            let found = tab.folder.entries.len();
+            if tab.searching() {
+                ui.label(format!("Searching… {looked} so far, {} found", format_count(found)));
+                if ui.add(button("Stop")).clicked() {
+                    tab.stop_search();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            let stopped = search.stop.load(std::sync::atomic::Ordering::Relaxed);
+            let end = match (found >= search::MOST, stopped) {
+                (true, _) => ". There are more, type a longer name",
+                (_, true) => ", then stopped",
+                _ => "",
+            };
+            ui.label(format!("{} found in {looked}{end}", format_count(found)));
+            if ui.add(button("Close search")).on_hover_text("Esc").clicked() {
+                actions.push(Action::ClearSearch);
+            }
+        });
+    });
 }
 
 pub(crate) fn filter_id(tab: u64) -> Id {

@@ -300,6 +300,17 @@ impl Sidebar {
             .collect()
     }
 
+    /// Quick access, for the Home page.
+    pub fn quick_cards(&self, settings: &Settings) -> Vec<Drive> {
+        let card = |place: Place| {
+            let key = path_key(&place.path);
+            let offline = self.is_offline(&key);
+            let Place { label, path, kind, icon } = place;
+            Drive { label, path, key, kind, icon, space: None, offline, checking: false }
+        };
+        self.quick_access(settings).into_iter().map(card).collect()
+    }
+
     fn icon(&self, place: &Place, key: &str) -> Icon {
         let usb = self.checks.get(key).and_then(|c| c.found.as_ref()).is_some_and(|f| f.usb);
         if usb && place.icon == Icon::Drive { Icon::DriveUsb } else { place.icon }
@@ -726,6 +737,10 @@ pub fn waiting_text(path: &Path, waited: Duration) -> &'static str {
 }
 
 fn load_children(path: &Path, env: &Env) {
+    // Tests answer for their made-up computers themselves.
+    if cfg!(test) && winfs::server_of(path).is_some() {
+        return;
+    }
     let (path, env) = (path.to_path_buf(), env.clone());
     std::thread::spawn(move || {
         let result = folder::subfolders(&path).map_err(|error| tab::describe(&error));

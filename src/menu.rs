@@ -1,6 +1,5 @@
 //! The commands for files, when they are possible, and the right-click menus.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use eframe::egui::{self, Align2, FontId, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -10,6 +9,7 @@ use crate::folder::ItemId;
 use crate::glyphs::{self, Glyph};
 use crate::tab::Tab;
 use crate::theme;
+use crate::views::Around;
 use crate::winfs::path_key;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -235,7 +235,8 @@ fn icon_row(ui: &mut Ui, can: Ability, actions: &mut Vec<Action>) {
 }
 
 /// For the selected files, of which `id` was clicked.
-pub fn for_items(ui: &mut Ui, tab: &Tab, id: ItemId, pinned: &HashSet<String>, can: Ability, actions: &mut Vec<Action>) {
+pub fn for_items(ui: &mut Ui, tab: &Tab, id: ItemId, around: Around, actions: &mut Vec<Action>) {
+    let can = around.can;
     prepare(ui);
     icon_row(ui, can, actions);
     divider(ui);
@@ -247,10 +248,19 @@ pub fn for_items(ui: &mut Ui, tab: &Tab, id: ItemId, pinned: &HashSet<String>, c
     if item(ui, Some(Glyph::NewTab), "Open in new tab", "", is_dir).clicked() {
         actions.push(Action::NewTab(tab.folder.open_path(id)));
     }
+    let path = tab.folder.open_path(id);
+    if tab.folder.is_collection() && item(ui, Some(Glyph::Up), "Open file location", "", true).clicked() {
+        actions.push(Action::Locate(path.clone()));
+    }
     divider(ui);
     if is_dir {
-        let path = tab.folder.open_path(id);
-        pin(ui, &path, pinned.contains(&path_key(&path)), actions);
+        pin(ui, &path, around.pinned.contains(&path_key(&path)), actions);
+    } else if tab.folder.sequence(id).is_none() {
+        let favorite = around.favorites.contains(&path_key(&path));
+        let label = if favorite { "Remove from Favorites" } else { "Add to Favorites" };
+        if item(ui, Some(Glyph::Star), label, "", true).clicked() {
+            actions.push(Action::Favorite(path, !favorite));
+        }
     }
     command(ui, Command::CopyPath, can, actions);
     if let Some(sequence) = tab.folder.sequence(id)

@@ -17,14 +17,16 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_CameraRoll, FOLDERID_PicturesLibrary, FOLDERID_Screenshots, FOLDERID_VideosLibrary, IShellItemArray, IShellLibrary, LFF_FORCEFILESYSTEM, ShellLibrary, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_SavedGames, FOLDERID_Videos,
+    FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_SavedGames, FOLDERID_Videos,
     IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, SHGetNameFromIDList, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellLink,
 };
-use windows::core::{GUID, HSTRING, Interface, PWSTR, w};
+use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key};
 
+use crate::home::Recent;
 use crate::icons::Icon;
 use crate::pages::Page;
 use crate::winfs::{self, DriveKind, Space};
@@ -161,9 +163,8 @@ pub(crate) fn shell_children(parsing_name: &str, mut each: impl FnMut(IShellItem
 
 /// Home and Gallery.
 pub fn top() -> Vec<Place> {
-    let home = known(&FOLDERID_Profile).map(|p| Place::new("Home", p, Kind::Home));
-    let gallery = Place::new("Gallery", Page::Gallery.path(), Kind::Gallery);
-    home.into_iter().chain([gallery]).collect()
+    let page = |page: Page, kind| Place::new(page.title(), page.path(), kind);
+    vec![page(Page::Home, Kind::Home), page(Page::Gallery, Kind::Gallery)]
 }
 
 /// Where photos and videos are kept: the folders that the Pictures and Videos
@@ -214,16 +215,30 @@ pub fn cloud() -> Vec<Place> {
     places
 }
 
+/// Pins, recent folders, recent files and favorites, as File Explorer lists them.
+const QUICK_ACCESS: &str = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
+
+fn property_key(name: PCWSTR) -> windows::core::Result<PROPERTYKEY> {
+    let mut key = PROPERTYKEY::default();
+    // SAFETY: callers pass a literal; valid output pointer.
+    unsafe { PSGetPropertyKeyFromName(name, &mut key)? };
+    Ok(key)
+}
+
+/// A real folder, not an archive such as .zip, which the shell can open like one.
+fn is_shell_folder(item: &IShellItem) -> bool {
+    // SAFETY: plain COM call on a live object.
+    unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM) }.is_ok_and(|a| a == SFGAO_FOLDER)
+}
+
 /// The folders pinned in File Explorer. Recently used folders, which Windows
 /// keeps in the same list, are left out.
 pub fn windows_pins() -> Result<Vec<Place>, String> {
     let _com = Com::new();
     let read = || -> windows::core::Result<Vec<Place>> {
-        let mut pinned = PROPERTYKEY::default();
-        // SAFETY: valid name and output pointer.
-        unsafe { PSGetPropertyKeyFromName(w!("System.Home.IsPinned"), &mut pinned)? };
+        let pinned = property_key(w!("System.Home.IsPinned"))?;
         let mut items = Vec::new();
-        shell_children("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}", |item| items.push(item))?;
+        shell_children(QUICK_ACCESS, |item| items.push(item))?;
         Ok(items
             .iter()
             .filter(|item| {
@@ -232,11 +247,45 @@ pub fn windows_pins() -> Result<Vec<Place>, String> {
                     .and_then(|item| unsafe { item.GetBool(&pinned) })
                     .is_ok_and(|pinned| pinned.as_bool())
             })
+            // Pinned files are the favorites of the Home page.
+            .filter(|item| is_shell_folder(item))
             .filter_map(|item| {
                 let path = name(item, SIGDN_FILESYSPATH)?;
                 Some(Place::new(name(item, SIGDN_NORMALDISPLAY)?, path, Kind::Folder))
             })
             .collect())
+    };
+    read().map_err(|e| e.message())
+}
+
+/// The favorites and the recently used files of File Explorer.
+pub fn recent_files() -> Result<Vec<Recent>, String> {
+    /// `System.Home.Grouping` of the recent files.
+    const RECENT: u32 = 3;
+    let _com = Com::new();
+    let read = || -> windows::core::Result<Vec<Recent>> {
+        let (pinned, group) = (property_key(w!("System.Home.IsPinned"))?, property_key(w!("System.Home.Grouping"))?);
+        let accessed = property_key(w!("System.DateAccessed"))?;
+        let mut files = Vec::new();
+        shell_children(QUICK_ACCESS, |item| {
+            let Ok(more) = item.cast::<IShellItem2>() else { return };
+            // SAFETY: plain COM calls on a live object.
+            let (favorite, group, opened) = unsafe {
+                let time = more.GetFileTime(&accessed).unwrap_or_default();
+                (
+                    more.GetBool(&pinned).is_ok_and(|p| p.as_bool()),
+                    more.GetUInt32(&group).unwrap_or(0),
+                    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime),
+                )
+            };
+            if (favorite || group == RECENT)
+                && !is_shell_folder(&item)
+                && let Some(path) = name(&item, SIGDN_FILESYSPATH)
+            {
+                files.push(Recent { path: path.into(), opened, favorite });
+            }
+        })?;
+        Ok(files)
     };
     read().map_err(|e| e.message())
 }

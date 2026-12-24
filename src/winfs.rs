@@ -521,6 +521,13 @@ fn shares(server: &str) -> Result<Vec<String>, u32> {
     }
 }
 
+/// Whether a folder only points to another one, which could lead in circles.
+/// Folders of OneDrive have the same mark, but are no links.
+pub fn is_link(path: &Path, attrs: u32) -> bool {
+    const REPARSE: u32 = 0x400;
+    attrs & REPARSE != 0 && std::fs::symlink_metadata(long_path(path)).map_or(true, |m| m.is_symlink())
+}
+
 /// The folder above, which for `\\nas\media` is the server `\\nas`.
 pub fn parent(path: &Path) -> Option<PathBuf> {
     let text = path.to_string_lossy();

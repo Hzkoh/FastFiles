@@ -16,7 +16,6 @@ use crate::icons;
 #[cfg(not(test))]
 use crate::places;
 
-const ATTR_REPARSE: u32 = 0x400;
 /// A folder on a NAS that says nothing for this long is left out.
 const SILENCE: Duration = Duration::from_secs(15);
 
@@ -56,10 +55,7 @@ fn walk(root: &Path, cancel: &AtomicBool, tx: &Sender<Batch>) {
             let skip = e.attrs & ATTR_HIDDEN != 0 || e.name.starts_with('.');
             if !skip && e.attrs & ATTR_DIRECTORY != 0 {
                 let path = dir.join(&e.name);
-                // Links could lead in circles. Folders of OneDrive are not links.
-                let link = e.attrs & ATTR_REPARSE != 0
-                    && std::fs::symlink_metadata(winfs::long_path(&path)).map_or(true, |m| m.is_symlink());
-                if !link {
+                if !winfs::is_link(&path, e.attrs) {
                     waiting.push(path);
                 }
             }

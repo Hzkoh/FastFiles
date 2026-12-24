@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{PtInRect, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect, PtInRect, ScreenToClient};
 use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -14,8 +15,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_RESTORE,
+    GetClientRect, GetCursorPos, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
@@ -92,6 +94,55 @@ pub fn cursor() -> (i32, i32) {
     // SAFETY: live output.
     unsafe { GetCursorPos(&mut point) };
     (point.x, point.y)
+}
+
+/// Where a window is while it is not maximized, in screen pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Placement {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
+}
+
+fn placement_of(window: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: live output. A closed window only makes it fail.
+    (unsafe { GetWindowPlacement(window, &mut place) } != 0).then_some(place)
+}
+
+/// Quick enough for every frame.
+pub fn placement(window: isize) -> Option<Placement> {
+    let place = placement_of(window as HWND)?;
+    let RECT { left, top, right, bottom } = place.rcNormalPosition;
+    // A minimized window remembers whether it comes back maximized.
+    let maximized = place.showCmd == SW_SHOWMAXIMIZED as u32
+        || place.showCmd == SW_SHOWMINIMIZED as u32 && place.flags & WPF_RESTORETOMAXIMIZED != 0;
+    Some(Placement { left, top, right, bottom, maximized })
+}
+
+/// Puts a window that is not visible yet back where it was. Maximizing is up to
+/// the caller.
+pub fn place(window: isize, to: Placement) {
+    let window = window as HWND;
+    let Placement { left, top, right, bottom, .. } = to;
+    let rect = RECT { left, top, right, bottom };
+    // Enough of the title bar must be on a screen to get hold of it.
+    let handle = RECT { left: left + 40, top, right: right - 40, bottom: top + 40 };
+    // SAFETY: plain values and a live window of this thread.
+    unsafe {
+        if right - left < 200 || bottom - top < 150 || MonitorFromRect(&handle, MONITOR_DEFAULTTONULL).is_null() {
+            return;
+        }
+        let Some(mut place) = placement_of(window) else { return };
+        place.rcNormalPosition = rect;
+        place.showCmd = SW_HIDE as u32;
+        place.flags = 0;
+        // Twice: a screen with another scale changes the size the first time.
+        SetWindowPlacement(window, &place);
+        SetWindowPlacement(window, &place);
+    }
 }
 
 type Handler = Box<dyn Fn(Shortcut) + Send + Sync>;

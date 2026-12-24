@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::app::{Action, FastFiles, Msg, Options};
-use crate::folder::GroupBy;
+use crate::folder::{GroupBy, SortBy};
 use crate::icons::Icon;
 use crate::menu::Command;
 use crate::network::{Group, test_device};
@@ -63,14 +63,20 @@ struct Ui {
 
 impl Ui {
     fn new(dir: &Path) -> Self {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
         let options = Options {
             paths: vec![dir.to_path_buf()],
             settings_file: Some(settings_file(dir)),
             live_places: false,
             window: 0,
+            restore: false,
+            read_only: false,
         };
+        Self::with(options)
+    }
+
+    fn with(options: Options) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut app = FastFiles::new(&ctx, options);
         app.launch_files = false;
         let mut ui = Self { ctx, app, time: 0.0, width: 1280.0, nodes: Vec::new() };
@@ -1060,6 +1066,8 @@ fn groups_by_date() {
     drop(ui);
     let mut ui = Ui::new(&dir.0);
     assert_eq!(ui.groups(), expected);
+    assert!(ui.app.tab().grid);
+    ui.click("List", 1);
     // Oldest first turns the groups around.
     ui.click("Modified", 1);
     assert_eq!(ui.groups()[0].0, "A long time ago");
@@ -1084,12 +1092,165 @@ fn downloads_start_grouped() {
     // Closing finishes saving.
     drop(ui);
     let data = Store::open(Some(settings_file(&dir.0))).data.clone();
-    assert_eq!((data.group_downloads, data.group_folders), (GroupBy::None, GroupBy::None));
+    assert_eq!((data.downloads.group, data.folders.group), (GroupBy::None, GroupBy::None));
 
     // Folders elsewhere stay as they were.
     let mut ui = Ui::new(&dir.0);
     assert_eq!(ui.rows()[..2], ["alpha", "beta"]);
     assert!(ui.groups().is_empty());
+}
+
+#[test]
+fn the_last_session_comes_back() {
+    let dir = TempDir::new("session");
+    let start = |dir: &Path| {
+        Ui::with(Options {
+            paths: Vec::new(),
+            settings_file: Some(settings_file(dir)),
+            live_places: false,
+            window: 0,
+            restore: true,
+            read_only: false,
+        })
+    };
+    let mut ui = start(&dir.0);
+    ui.app.act(Action::Navigate(dir.0.clone()));
+    ui.settle();
+    ui.click("Size", 1);
+    ui.click("Grid", 1);
+    ui.app.act(Action::NewTab(dir.0.join("alpha")));
+    ui.settle();
+    // New tabs look like the last choice.
+    assert!(ui.app.tab().grid && ui.app.tab().params.sort == SortBy::Size);
+    ui.app.act(Action::NewTab(PathBuf::from(r"\\wsl.localhost\none")));
+    ui.app.act(Action::SelectTab(1));
+    ui.settle();
+    drop(ui);
+
+    let mut ui = start(&dir.0);
+    assert_eq!((ui.app.tabs.len(), ui.app.active), (3, 1));
+    assert_eq!(ui.rows(), ["inner", "deep.txt"]);
+    assert!(ui.app.tab().grid && ui.app.tab().params.sort == SortBy::Size);
+    // The others wait until they are looked at.
+    assert!(ui.app.tabs[0].asleep && ui.app.tabs[2].asleep);
+    ui.app.act(Action::SelectTab(0));
+    ui.settle();
+    assert_eq!(ui.rows().len(), 6);
+    ui.app.act(Action::CloseTab(1));
+    // Linux never starts by itself, also not when it was in front.
+    ui.app.active = 1;
+    ui.settle();
+    drop(ui);
+    let mut ui = start(&dir.0);
+    assert!(ui.app.active == 1 && ui.app.tab().asleep && ui.shows("Linux is not started yet"));
+    drop(ui);
+
+    // Opened for one folder: that is all it shows, and the session stays.
+    let mut ui = Ui::new(&dir.0.join("beta"));
+    assert_eq!((ui.app.tabs.len(), ui.path()), (1, dir.0.join("beta")));
+    drop(ui);
+    assert_eq!(start(&dir.0).app.tabs.len(), 2);
+}
+
+#[test]
+fn search_in_subfolders() {
+    let dir = TempDir::new("deep");
+    std::fs::write(dir.0.join("alpha").join("inner").join("red wine.txt"), "x").unwrap();
+    std::fs::create_dir(dir.0.join(".cache")).unwrap();
+    std::fs::write(dir.0.join(".cache").join("red.txt"), "x").unwrap();
+    let mut ui = Ui::new(&dir.0);
+    assert!(!ui.rows().contains(&".cache".into()));
+    assert!(!ui.shows("Search subfolders"));
+    ui.type_text("red");
+    assert_eq!(ui.rows(), ["red.txt"]);
+    ui.click("Search subfolders", 1);
+    assert_eq!(ui.rows(), ["red wine.txt", "red.txt"]);
+    assert!(ui.shows("2 found in 4 folders"), "{:?}", ui.nodes);
+    assert!(!ui.can(Command::NewFolder) && ui.can(Command::SelectAll));
+
+    // More letters search again.
+    ui.click_at(ui.nodes.iter().find(|(l, _)| l == "Clear search").unwrap().1.center() - vec2(40.0, 0.0), 1);
+    ui.type_text(" wi");
+    assert_eq!(ui.rows(), ["red wine.txt"]);
+    // Hidden folders are searched once they are shown.
+    ui.click("View", 1);
+    ui.click("Hidden files", 1);
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.rows().is_empty() || ui.rows() == ["red wine.txt"]);
+
+    // Its folder opens with the file selected.
+    ui.app.act(Action::Navigate(dir.0.join("alpha")));
+    ui.settle();
+    ui.type_text("wine");
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.rows(), ["red wine.txt"]);
+    ui.click_right("red wine.txt");
+    ui.click("Open file location", 1);
+    assert_eq!(ui.path(), dir.0.join("alpha").join("inner"));
+    assert_eq!(ui.selected().as_deref(), Some("red wine.txt"));
+
+    // Escape goes back to the folder itself.
+    ui.app.act(Action::Navigate(dir.0.clone()));
+    ui.settle();
+    ui.type_text("deep");
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.rows(), ["deep.txt"]);
+    // A file that is deleted leaves the results.
+    ui.click("deep.txt", 1);
+    ui.key(Modifiers::NONE, Key::Delete);
+    ui.wait_for_jobs();
+    assert!(ui.rows().is_empty());
+    ui.key(Modifiers::CTRL, Key::Z);
+    ui.wait_for_jobs();
+    assert_eq!(ui.rows(), ["deep.txt"]);
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.tab().search.is_none() && ui.rows().contains(&".cache".into()));
+}
+
+#[test]
+fn home_page() {
+    let dir = TempDir::new("home");
+    let file = |name: &str, opened, favorite| crate::home::Recent { path: dir.0.join(name), opened, favorite };
+    let now = 134_000_000_000_000_000;
+    *crate::home::TEST_FILES.lock().unwrap() = vec![
+        file("red.txt", now - 5, false),
+        file(r"alpha\deep.txt", now, false),
+        file("blue.txt", 0, true),
+        file("gone.txt", now, false),
+    ];
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::WindowsPins, &[("My pin", &dir.0.join("beta"), Kind::Folder)]);
+    // The names would be on screen twice.
+    ui.app.settings.data.details = false;
+    ui.key(Modifiers::CTRL, Key::T);
+    assert_eq!(ui.path(), Page::Home.path());
+    let groups = |ui: &mut Ui| ui.groups().into_iter().map(|(t, n)| format!("{t} {n}")).collect::<Vec<_>>();
+    assert_eq!(groups(&mut ui), ["Favorites 1", "Recent 2"]);
+    // The last opened first, and nothing that is gone.
+    assert_eq!(ui.rows(), ["blue.txt", "deep.txt", "red.txt"]);
+    assert!(ui.shows("Favorites") && !ui.can(Command::NewFolder) && ui.can(Command::SelectAll));
+
+    ui.click_right("deep.txt");
+    ui.click("Add to Favorites", 1);
+    ui.wait_for(|app| app.tab().groups[0].count == 2);
+    ui.settle();
+    ui.click_right("deep.txt");
+    ui.click("Open file location", 1);
+    assert_eq!((ui.path(), ui.selected().as_deref()), (dir.0.join("alpha"), Some("deep.txt")));
+    ui.key(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(groups(&mut ui), ["Favorites 2", "Recent 1"]);
+
+    // The cards on top open like in the sidebar.
+    for grid in ["Grid", "List"] {
+        ui.click(grid, 1);
+        ui.click("My pin", 1);
+        assert_eq!(ui.path(), dir.0.join("beta"));
+        ui.key(Modifiers::ALT, Key::ArrowLeft);
+    }
+    ui.type_text("zzz");
+    assert!(ui.rows().is_empty() && !ui.app.tab().can_search());
+    drop(ui);
+    assert_eq!(Store::open(Some(settings_file(&dir.0))).data.favorites, [dir.0.join(r"alpha\deep.txt")]);
 }
 
 #[test]
