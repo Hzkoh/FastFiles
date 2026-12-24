@@ -147,11 +147,26 @@ impl Network {
         let mut devices: Vec<_> = self
             .found
             .iter()
-            .filter(|f| f.device.group == group)
+            .filter(|f| f.device.group == group && self.is_shown(f))
             .map(|f| (&f.device, self.is_gone(f)))
             .collect();
         devices.sort_by_key(|(d, _)| (d.name.to_lowercase(), d.id.clone()));
         devices
+    }
+
+    /// A NAS announces itself twice: as a computer, and as a device with a web
+    /// page. Once it is known as a computer, the other one only repeats it.
+    fn is_shown(&self, found: &Found) -> bool {
+        let device = &found.device;
+        let repeats = device.group == Group::Other && device.path.is_none() && !device.ip.is_empty();
+        !repeats || !self.found.iter().any(|f| f.device.path.is_some() && f.device.ip == device.ip)
+    }
+
+    /// The web page of a computer, which may be known from the device it also is.
+    pub fn web_page<'a>(&'a self, device: &'a Device) -> Option<&'a str> {
+        let same = |f: &&Found| !device.ip.is_empty() && f.device.ip == device.ip && f.device.web.is_some();
+        let twin = || self.found.iter().filter(|_| device.path.is_some()).find(same);
+        device.web.as_deref().or_else(|| twin()?.device.web.as_deref())
     }
 
     fn is_gone(&self, found: &Found) -> bool {
@@ -185,7 +200,7 @@ impl Network {
     }
 
     pub fn count(&self) -> usize {
-        self.found.len()
+        self.found.iter().filter(|f| self.is_shown(f)).count()
     }
 }
 
@@ -370,7 +385,9 @@ mod tests {
         assert_eq!(computers[0].0.name, "Attic");
         assert_eq!(computers[0].0.path, Some(r"\\10.0.0.8".into()));
         assert_eq!(computers[0].0.icon, Icon::NasServer);
-        assert_eq!(network.devices(Group::Other)[0].0.icon, Icon::NasServer);
+        // Shown once, with the web page of its other form.
+        assert_eq!((network.devices(Group::Other).len(), network.count()), (0, 1));
+        assert_eq!(network.web_page(computers[0].0), Some("http://10.0.0.8/"));
         // Searching again changes nothing.
         network.finish();
         network.begin();

@@ -7,7 +7,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration};
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use fastfiles::app::{FastFiles, Options};
-use fastfiles::{fileops, gui_bench::GuiBench, settings, theme, window, winfs};
+use fastfiles::{fileops, gallery, gui_bench::GuiBench, settings, theme, window, winfs};
 
 struct App {
     files: FastFiles,
@@ -114,6 +114,9 @@ fn main() -> eframe::Result {
                 restore: true,
                 read_only: bench.is_some(),
             };
+            if let Some(file) = &options.settings_file {
+                gallery::remember_dates_in(file.with_file_name("photo-dates.bin"));
+            }
             let files = FastFiles::new(&cc.egui_ctx, options);
             window::attach(window, files.shortcuts());
             files.accept_drops();

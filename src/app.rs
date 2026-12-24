@@ -809,7 +809,11 @@ impl FastFiles {
                     tab.refresh(&env);
                 }
             }
-            Action::DragOut => drag::start(&env.ctx, self.selected_files(), self.window),
+            Action::DragOut => {
+                let files = self.selected_files();
+                let Some(dir) = files.first().and_then(|f| winfs::parent(f)) else { return };
+                drag::start(&env.ctx.clone(), files, self.window, move || env.send(Msg::Changed(dir.clone())));
+            }
             Action::Locate(file) => self.tab().locate(&file, &env),
             Action::SearchSubfolders => self.tab().search_subfolders(&env),
             Action::ClearSearch => {

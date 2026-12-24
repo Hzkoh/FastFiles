@@ -177,6 +177,11 @@ impl Card<'_> {
 }
 
 fn open_on_click(response: &Response, path: &Path, pinned: bool, actions: &mut Vec<Action>) {
+    open_or(response, path, pinned, None, actions);
+}
+
+/// A computer can also have a web page, which goes into its menu.
+fn open_or(response: &Response, path: &Path, pinned: bool, web: Option<&str>, actions: &mut Vec<Action>) {
     if response.clicked() {
         actions.push(Action::Navigate(path.into()));
     }
@@ -184,7 +189,14 @@ fn open_on_click(response: &Response, path: &Path, pinned: bool, actions: &mut V
         actions.push(Action::NewTab(path.into()));
     }
     drag::zone(response, path);
-    response.context_menu(|ui| menu::for_place(ui, path, pinned, actions));
+    response.context_menu(|ui| {
+        menu::for_place(ui, path, pinned, actions);
+        if let Some(web) = web
+            && menu::item(ui, Some(Glyph::Open), "Open web page", "", true).clicked()
+        {
+            actions.push(Action::OpenWeb(web.into()));
+        }
+    });
 }
 
 fn page_area(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
@@ -407,7 +419,8 @@ pub fn network(
                     space: None,
                 };
                 let response = card.draw(ui, rect);
-                open_on_click(&response, path, sidebar.pinned.contains(&key), actions);
+                let web = network.web_page(device);
+                open_or(&response, path, sidebar.pinned.contains(&key), web, actions);
             });
         }
         if !any {

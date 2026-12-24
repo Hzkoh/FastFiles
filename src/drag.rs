@@ -251,8 +251,9 @@ fn main_button_down() -> bool {
 }
 
 /// Starts to drag these files, while the mouse button is down in the window.
-/// Call it from the UI thread.
-pub fn start(ctx: &Context, files: Vec<PathBuf>, window: isize) {
+/// Call it from the UI thread. `gone` is called when another program has moved
+/// some of them away.
+pub fn start(ctx: &Context, files: Vec<PathBuf>, window: isize, gone: impl Fn() + Send + 'static) {
     let shared = shared(ctx);
     shared.lock().unwrap().own = Some(files.clone());
     if window == 0 {
@@ -272,7 +273,25 @@ pub fn start(ctx: &Context, files: Vec<PathBuf>, window: isize) {
             run(&data, window, ui_thread);
         }
         shared.lock().unwrap().own = None;
+        watch(&files, gone);
     });
+}
+
+/// The other program does not say when it is done, or whether it moves the files.
+fn watch(files: &[PathBuf], gone: impl Fn()) {
+    let missing = || files.iter().take(50).filter(|f| !winfs::long_path(f).exists()).count();
+    let mut before = 0;
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(400));
+        let now = missing();
+        if now != before {
+            gone();
+            before = now;
+        }
+        if now == files.len().min(50) {
+            return;
+        }
+    }
 }
 
 fn run(data: &IDataObject, window: isize, ui_thread: u32) {
