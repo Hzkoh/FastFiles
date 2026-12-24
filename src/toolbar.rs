@@ -725,6 +725,15 @@ impl FastFiles {
             icons::set_yellow_folders(ui.ctx(), settings.yellow_folders);
             save = true;
         }
+        menu::divider(ui);
+        for (label, app_icons) in [("App icons", true), ("FastFiles icons", false)] {
+            if menu::check(ui, label, settings.app_icons == app_icons).clicked() {
+                settings.app_icons = app_icons;
+                self.thumbs.app_icons = app_icons;
+                save = true;
+            }
+        }
+        menu::divider(ui);
         let tab = &mut self.tabs[self.active];
         if menu::check(ui, "Hidden files", tab.params.show_hidden).clicked() {
             tab.params.show_hidden = !tab.params.show_hidden;

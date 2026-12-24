@@ -46,6 +46,11 @@ Network is only searched, and Linux only started, when you click it.
 The Network page shows what Windows network discovery finds. If a share needs a login,
 the normal Windows login window opens. FastFiles never sees the password.
 
+Files show the icons of Windows and its programs. View > FastFiles icons switches to the
+built-in ones, which are also used for folders, drives, .zip, .rar and .7z, and when
+Windows has only a blank page. .blend files show the picture saved inside, and in the
+grid folders show a photo that is directly inside.
+
 View > Yellow folders switches the folder color. The icons are in `assets/icons`.
 
 ## Groups

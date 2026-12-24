@@ -17,7 +17,7 @@ use crate::icons::{self, Icon};
 use crate::menu::{self, Ability};
 use crate::tab::Tab;
 use crate::theme;
-use crate::thumbs::{self, Thumbs};
+use crate::thumbs::{self, IconOf, Key, Thumbs};
 use crate::winfs::{self, format_time, path_key};
 use crate::{app, fileops};
 
@@ -167,7 +167,7 @@ impl Columns {
     }
 }
 
-pub fn list(ui: &mut Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action>) {
+pub fn list(ui: &mut Ui, tab: &mut Tab, thumbs: &mut Thumbs, around: Around, actions: &mut Vec<Action>) {
     let bar = ui.spacing().scroll.allocated_width();
     let columns = Columns::new(ui.max_rect().left(), ui.available_width() - bar);
     header(ui, tab, &columns, actions);
@@ -196,7 +196,8 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action
             let id = tab.order[i];
             let rect = row_rect(i);
             let response = item_input(ui, rect, tab, id, around, actions);
-            list_row(ui, rect, tab, id, &columns, response.hovered(), around.is_cut(tab, id));
+            let state = (response.hovered(), around.is_cut(tab, id));
+            list_row(ui, rect, tab, id, thumbs, &columns, state);
             if tab.rename.as_ref().is_some_and(|r| r.id == id) {
                 let left = columns.name.0 + PAD + 20.0;
                 let right = columns.name.1 - 4.0;
@@ -334,13 +335,21 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
     ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
 }
 
-fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hovered: bool, faint: bool) {
+fn list_row(
+    ui: &Ui,
+    rect: Rect,
+    tab: &Tab,
+    id: ItemId,
+    thumbs: &mut Thumbs,
+    columns: &Columns,
+    (hovered, faint): (bool, bool),
+) {
     let folder = &tab.folder;
     let entry = folder.entry(id);
     theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), tab.is_selected(id), hovered);
     let y = rect.center().y;
     let left = columns.name.0 + PAD;
-    icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id, faint);
+    icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id, thumbs, faint);
 
     let mut right = columns.name.1 - 10.0;
     if let Some((frames, missing)) = frame_labels(folder, id) {
@@ -348,6 +357,9 @@ fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hover
         if let Some(missing) = missing {
             right = text_right(ui, right, y, &missing, theme::WARN) - 10.0;
         }
+    }
+    if icons::is_blend_backup(entry.ext()) {
+        right = text_right(ui, right, y, "backup", theme::WEAK) - 10.0;
     }
     let color = match (faint, entry.is_hidden()) {
         (true, _) => theme::TEXT.gamma_multiply(0.5),
@@ -369,8 +381,43 @@ fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hover
     }
 }
 
-fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, faint: bool) {
+/// Which icon of Windows a file gets, if any.
+fn icon_of(folder: &Folder, id: ItemId) -> Option<IconOf> {
     let entry = folder.entry(id);
+    if entry.is_dir() || folder.sequence(id).is_some() {
+        return None;
+    }
+    match entry.ext() {
+        "zip" | "rar" | "7z" => None,
+        // Reading the icon out of a file must not download it.
+        "exe" | "lnk" | "ico" | "url" | "scr" | "cur" | "ani" if !entry.is_cloud_only() => {
+            Some(IconOf::File(folder.path_of(entry), entry.modified))
+        }
+        ext if icons::is_blend_backup(ext) => Some(IconOf::Type("blend".into())),
+        // What follows the last dot is not always a type.
+        ext if ext.len() > 16 || ext.contains(' ') || ext.bytes().all(|b| b.is_ascii_digit()) => None,
+        ext => Some(IconOf::Type(ext.into())),
+    }
+}
+
+/// The icon of Windows, or that of FastFiles until it is there or if there is none.
+fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
+    let entry = folder.entry(id);
+    let opacity = if entry.is_hidden() || faint { 0.5 } else { 1.0 };
+    if thumbs.app_icons
+        && let Some(of) = icon_of(folder, id)
+    {
+        // They fill their square, ours have some space around them.
+        let square = if rect.width() > 40.0 { rect.scale_from_center(0.88) } else { rect };
+        let (square, pixels) = icons::pixel_square(ui, square);
+        if let Some(texture) = thumbs.icon(of, pixels.min(256)) {
+            // Old icons are small. Enlarge them only a little.
+            let largest = texture.resolution_vec2() * 1.5 / ui.ctx().pixels_per_point();
+            let place = if largest.x < square.width() { Rect::from_center_size(square.center(), largest) } else { square };
+            ui.painter().image(texture.id(), place, icons::WHOLE, Color32::WHITE.gamma_multiply(opacity));
+            return;
+        }
+    }
     let icon = if !entry.is_dir() {
         icons::file(entry.ext(), folder.sequence(id).is_some())
     } else if winfs::server_of(&folder.path).is_some() && !winfs::is_wsl(&folder.path) {
@@ -378,37 +425,55 @@ fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, faint: bool) {
     } else {
         icons::folder(ui, &folder.path_of(entry))
     };
-    icons::paint(ui, rect, icon, if entry.is_hidden() || faint { 0.5 } else { 1.0 });
+    if icon == Icon::Folder
+        && rect.width() > 40.0
+        && let Some(photo) = thumbs.get(Key::Inside(folder.path_of(entry), entry.modified))
+    {
+        return icons::paint_folder(ui, rect, &photo, opacity);
+    }
+    icons::paint(ui, rect, icon, opacity);
 }
 
-fn wants_thumbnail(entry: &Entry) -> bool {
-    !entry.is_dir() && !entry.is_cloud_only() && thumbs::is_supported(entry.ext())
+fn wants_thumbnail(entry: &Entry, app_icons: bool) -> bool {
+    !entry.is_dir()
+        && !entry.is_cloud_only()
+        && thumbs::is_supported(entry.ext())
+        && !(app_icons && entry.ext() == "ico")
 }
 
 /// The thumbnail, or an icon until it is ready. It sits on the bottom edge, next
 /// to the name below it, however wide or tall the image is.
 fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
     let file = folder.thumbnail_file(id);
-    let texture = wants_thumbnail(file)
-        .then(|| thumbs.get((folder.path_of(file), file.modified)))
+    let texture = wants_thumbnail(file, thumbs.app_icons)
+        .then(|| thumbs.get(Key::Picture(folder.path_of(file), file.modified)))
         .flatten();
     let Some(texture) = texture else {
         let side = rect.width().min(rect.height());
         // The drawings have some empty space at the bottom themselves.
         let center = pos2(rect.center().x, rect.bottom() - side * 0.44);
-        return icon(ui, Rect::from_center_size(center, vec2(side, side)), folder, id, faint);
+        icon(ui, Rect::from_center_size(center, vec2(side, side)), folder, id, thumbs, faint);
+        if icons::is_blend_backup(file.ext()) {
+            badge(ui, rect.center_bottom(), Align2::CENTER_BOTTOM, "backup", theme::TEXT);
+        }
+        return;
     };
     let size = texture.resolution_vec2();
     let mut scale = (rect.width() / size.x).min(rect.height() / size.y);
-    if size.max_elem() < 256.0 {
+    if size.max_elem() < 256.0 && file.ext() != "blend" {
         // The image itself is this small. Do not blow it up.
         scale = scale.min(1.0);
     }
     let size = size * scale;
     let area = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let tint = Color32::WHITE.gamma_multiply(if faint { 0.5 } else { 1.0 });
-    ui.painter().image(texture.id(), area, uv, tint);
+    ui.painter().image(texture.id(), area, icons::WHOLE, tint);
+    if file.ext() == "blend" {
+        // Without the logo it would look like a normal picture.
+        let logo = Rect::from_min_size(area.right_bottom() - vec2(24.0, 24.0), vec2(20.0, 20.0));
+        ui.painter().rect_filled(logo.expand(2.0), 5.0, Color32::from_black_alpha(150));
+        icon(ui, logo, folder, id, thumbs, faint);
+    }
 }
 
 /// Lines of items below one heading. Without groups there is one without a heading.

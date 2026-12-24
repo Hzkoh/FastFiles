@@ -181,6 +181,8 @@ impl FastFiles {
             std::thread::spawn(move || folders.send(Msg::KnownFolders(places::known_folders())));
         }
         icons::set_yellow_folders(ctx, settings.data.yellow_folders);
+        let mut thumbs = Thumbs::new(ctx);
+        thumbs.app_icons = settings.data.app_icons;
         let mut app = Self {
             rx,
             tabs: Vec::new(),
@@ -193,7 +195,7 @@ impl FastFiles {
             window: options.window,
             focused: true,
             looked: Instant::now(),
-            thumbs: Thumbs::new(ctx),
+            thumbs,
             tile: 150.0,
             drag_tab: None,
             address: None,
@@ -910,7 +912,7 @@ impl FastFiles {
         if tab.grid {
             views::grid(ui, tab, &mut self.thumbs, self.tile, around, actions);
         } else {
-            views::list(ui, tab, around, actions);
+            views::list(ui, tab, &mut self.thumbs, around, actions);
         }
     }
 

@@ -25,6 +25,9 @@ crossbeam-channel = "0.5"
 rayon = "1.12"
 # Draws the SVG icons. No text or images are needed inside them.
 resvg = { version = "0.51", default-features = false }
+# Pictures inside .blend files are compressed.
+flate2 = "1.1"
+ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

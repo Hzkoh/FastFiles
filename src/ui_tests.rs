@@ -17,6 +17,7 @@ use crate::places::{Kind, Place, Probe, Status};
 use crate::settings::Store;
 use crate::sidebar::{Section, Source};
 use crate::tab::Login;
+use crate::thumbs::{IconOf, Key as Load};
 use crate::winfs::{self, path_key};
 
 struct TempDir(PathBuf);
@@ -1087,4 +1088,30 @@ fn downloads_start_grouped() {
     let mut ui = Ui::new(&dir.0);
     assert_eq!(ui.rows()[..2], ["alpha", "beta"]);
     assert!(ui.groups().is_empty());
+}
+
+#[test]
+fn icons_of_programs() {
+    let dir = TempDir::new("app-icons");
+    std::fs::copy(dir.0.join("frame_0001.png"), dir.0.join("beta").join("photo.png")).unwrap();
+    std::fs::write(dir.0.join("scene.blend1"), "?").unwrap();
+    std::fs::write(dir.0.join("pack.zip"), "?").unwrap();
+    let mut ui = Ui::new(&dir.0);
+    let is_type = |key: &Load, ext: &str| matches!(key, Load::Icon(IconOf::Type(e), _) if e == ext);
+    ui.wait_for(|app| app.thumbs.has(|key| is_type(key, "txt")));
+    assert!(!ui.app.thumbs.has(|key| is_type(key, "zip")));
+    assert!(!ui.app.thumbs.has(|key| matches!(key, Load::Inside(..))));
+    // Only the folder with a photo gets one, and only in the grid.
+    ui.click("Grid", 1);
+    ui.wait_for(|app| app.thumbs.has(|key| matches!(key, Load::Inside(folder, _) if folder.ends_with("beta"))));
+    assert!(!ui.app.thumbs.has(|key| matches!(key, Load::Inside(folder, _) if folder.ends_with("alpha"))));
+
+    ui.click("View", 1);
+    ui.click("FastFiles icons", 1);
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(!ui.app.thumbs.app_icons);
+    drop(ui);
+    let ui = Ui::new(&dir.0);
+    assert!(!ui.app.thumbs.app_icons);
+    assert!(!ui.app.thumbs.has(|key| matches!(key, Load::Icon(..))));
 }
