@@ -71,6 +71,19 @@ impl Dates {
     }
 }
 
+/// 0 if there is no such time.
+pub fn from_local(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16) -> u64 {
+    to_utc(&SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        ..Default::default()
+    })
+}
+
 fn number(time: FILETIME) -> u64 {
     u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }

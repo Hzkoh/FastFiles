@@ -221,8 +221,8 @@ pub fn file(ext_lower: &str, sequence: bool) -> Icon {
         return Icon::FileImage;
     }
     match ext_lower {
-        "ico" | "svg" | "heic" | "heif" | "avif" | "jfif" | "psb" | "cr2" | "cr3" | "nef" | "arw"
-        | "dng" | "orf" | "rw2" | "raf" | "ai" | "xcf" | "kra" => Icon::FileImage,
+        "ico" | "svg" | "heic" | "heif" | "avif" | "jfif" | "psb" | "ai" | "xcf" | "kra" => Icon::FileImage,
+        e if crate::exif::is_raw(e) => Icon::FileImage,
         e if is_video_extension(e) => Icon::FileVideo,
         "wav" | "mp3" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "wma" | "opus" | "aif" | "aiff"
         | "mid" | "midi" => Icon::FileAudio,

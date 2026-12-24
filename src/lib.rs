@@ -1,11 +1,13 @@
 //! FastFiles: a fast file explorer for Windows.
 
 pub mod app;
+mod artwork;
 mod blend;
 pub mod clipboard;
 mod dates;
 pub mod devices;
 pub mod drag;
+pub mod exif;
 pub mod fileops;
 pub mod folder;
 pub mod gallery;

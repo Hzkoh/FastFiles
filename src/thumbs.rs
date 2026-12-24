@@ -26,13 +26,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 
-use crate::blend;
+use crate::{artwork, blend, exif};
 use crate::icons::is_video_extension;
 use crate::places::Com;
 use crate::winfs::{self, ATTR_CLOUD_ONLY, ATTR_DIRECTORY, ATTR_HIDDEN, RawEntry};
 
 /// Longest side of a thumbnail in pixels.
-const MAX_SIDE: u32 = 256;
+pub const MAX_SIDE: u32 = 256;
 const UPLOADS_PER_FRAME: usize = 6;
 /// Decoded images waiting for upload. Workers pause when this is full.
 const BACKLOG: usize = 16;
@@ -83,17 +83,16 @@ impl Key {
 
 /// Whether a file of this type can have a real thumbnail.
 pub fn is_supported(ext_lower: &str) -> bool {
-    can_decode(ext_lower) || asks_windows(ext_lower) || ext_lower == "blend"
+    can_decode(ext_lower)
+        || asks_windows(ext_lower)
+        || exif::is_raw(ext_lower)
+        || matches!(ext_lower, "blend" | "psd" | "psb" | "dpx")
 }
 
 /// Videos and image formats that Windows, or a program installed in it, can read.
 fn asks_windows(ext_lower: &str) -> bool {
     is_video_extension(ext_lower)
-        || matches!(
-            ext_lower,
-            "heic" | "heif" | "avif" | "jfif" | "jxr" | "psd" | "cr2" | "cr3" | "nef" | "arw" | "dng"
-                | "orf" | "rw2" | "raf"
-        )
+        || matches!(ext_lower, "heic" | "heif" | "avif" | "jfif" | "jxr")
 }
 
 pub fn can_decode(ext_lower: &str) -> bool {
@@ -327,11 +326,21 @@ fn load(key: &Key) -> Option<ColorImage> {
     }
 }
 
+/// For measuring with real files from outside.
+#[doc(hidden)]
+pub fn preview_for_test(path: &Path) -> Option<ColorImage> {
+    thumbnail(path)
+}
+
 fn thumbnail(path: &Path) -> Option<ColorImage> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     match ext.as_str() {
         "blend" => blend::preview(path),
         ext if can_decode(ext) => decode(path),
+        "dpx" => artwork::dpx(path),
+        // Windows can only read these if a program for them is installed.
+        "psd" | "psb" => artwork::photoshop(path).or_else(|| from_windows(path)),
+        ext if exif::is_raw(ext) => exif::preview(path).or_else(|| from_windows(path)),
         _ => from_windows(path),
     }
 }
