@@ -87,7 +87,9 @@ impl Ui {
             events,
             ..Default::default()
         };
-        let output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        let mut output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        // Nothing is drawn here, so the images are not needed.
+        output.textures_delta.clear();
         if let Some(update) = output.platform_output.accesskit_update {
             self.nodes = update
                 .nodes
