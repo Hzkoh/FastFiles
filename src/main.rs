@@ -15,6 +15,10 @@ struct App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.files.before_frame(ctx, input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(bench) = &mut self.bench {
             bench.before(&mut self.files, ui.ctx(), frame.info().cpu_usage);

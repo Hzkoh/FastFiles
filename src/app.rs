@@ -143,6 +143,8 @@ pub struct FastFiles {
     window: isize,
     focused: bool,
     looked: Instant,
+    /// Mouse and key events for the next frame.
+    later: Vec<egui::Event>,
     /// Whether the tabs of this window are those to open next time.
     remember_tabs: bool,
     /// The tab, its kind of folder and its look in the last frame.
@@ -222,6 +224,7 @@ impl FastFiles {
             window: options.window,
             focused: true,
             looked: Instant::now(),
+            later: Vec::new(),
             remember_tabs: options.restore && options.paths.is_empty(),
             seen: None,
             thumbs,
@@ -854,6 +857,23 @@ impl FastFiles {
                 env.send(Msg::Notice(format!("{}: {error}", folder_label(&path))));
             }
         });
+    }
+
+    /// Changes the input of the next frame. egui looks for what was pressed under the
+    /// last position of the mouse in a frame. If the mouse already moved on in the same
+    /// frame, that is another file, so the rest has to wait for the next frame.
+    pub fn before_frame(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let mut events = std::mem::take(&mut self.later);
+        events.append(&mut input.events);
+        let is_button = |e: &egui::Event| matches!(e, egui::Event::PointerButton { .. });
+        let is_move = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
+        if let Some(button) = events.iter().position(is_button)
+            && let Some(moved) = events[button..].iter().position(is_move)
+        {
+            self.later = events.split_off(button + moved);
+            ctx.request_repaint();
+        }
+        input.events = events;
     }
 
     /// Draws one frame.

@@ -238,6 +238,11 @@ pub fn is_dragging(ctx: &Context) -> bool {
 }
 
 #[cfg(test)]
+pub fn end_for_test(ctx: &Context) {
+    shared(ctx).lock().unwrap().own = None;
+}
+
+#[cfg(test)]
 pub fn dragged_files(ctx: &Context) -> Option<Vec<PathBuf>> {
     shared(ctx).lock().unwrap().own.clone()
 }

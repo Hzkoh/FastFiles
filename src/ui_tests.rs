@@ -87,13 +87,14 @@ impl Ui {
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.016;
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 800.0))),
             time: Some(self.time),
             focused: true,
             events,
             ..Default::default()
         };
+        self.app.before_frame(&self.ctx, &mut input);
         let mut output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
         // Nothing is drawn here, so the images are not needed.
         output.textures_delta.clear();
@@ -1277,6 +1278,29 @@ fn drag_and_drop() {
     mouse(&mut ui, red + vec2(30.0, 5.0), None);
     assert_eq!(drag::dragged_files(&ui.ctx), Some(vec![dir.0.join("red.txt")]));
     assert_eq!(ui.selected().as_deref(), Some("red.txt"));
+
+    mouse(&mut ui, red, Some(false));
+    drag::end_for_test(&ui.ctx);
+
+    // On a busy PC, everything from pressing to moving on can come in one frame.
+    let blue = at(&ui, "blue.txt");
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.click("readme.txt", 1);
+    let button = |pressed, pos| {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    };
+    ui.frame(vec![Event::PointerMoved(red), button(true, red), Event::PointerMoved(blue), Event::PointerMoved(blue)]);
+    for _ in 0..3 {
+        ui.frame(vec![]);
+    }
+    assert_eq!(ui.selected().as_deref(), Some("red.txt"));
+    assert_eq!(drag::dragged_files(&ui.ctx), Some(vec![dir.0.join("red.txt")]));
+    ui.frame(vec![button(false, blue)]);
+    ui.settle();
+    ui.frame(vec![Event::PointerMoved(blue), button(true, blue), button(false, blue), Event::PointerMoved(red)]);
+    ui.settle();
+    assert_eq!(ui.selected().as_deref(), Some("blue.txt"));
+    ui.click("red.txt", 1);
 
     // Over a folder, with Ctrl, over a file, and over the title bar.
     let files = [dir.0.join("red.txt")];
