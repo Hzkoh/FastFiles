@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{E_ABORT, HWND};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -288,6 +289,32 @@ fn count(n: usize) -> String {
 fn parents<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     paths.into_iter().filter_map(|p| winfs::parent(p)).filter(|p| seen.insert(path_key(p))).collect()
+}
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits until no job is running any more.
+pub fn wait() {
+    while RUNNING.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Counts a job as running until it is dropped, even if the job panics.
+pub struct Running(());
+
+impl Running {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Does the job. `window` owns the dialogs of Windows, 0 for none.

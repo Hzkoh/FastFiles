@@ -19,6 +19,9 @@ pub struct Settings {
     /// Open the sidebar down to the current folder.
     pub follow: bool,
     pub yellow_folders: bool,
+    /// Whether the sidebar and the details pane are shown.
+    pub sidebar: bool,
+    pub details: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +33,8 @@ impl Default for Settings {
             sidebar_width: 240.0,
             follow: false,
             yellow_folders: false,
+            sidebar: true,
+            details: true,
         }
     }
 }

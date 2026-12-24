@@ -9,12 +9,13 @@ use eframe::egui::{
 };
 
 use crate::app::Action;
+use crate::glyphs::Glyph;
 use crate::icons::{self, Icon};
 use crate::network::{Device, Group, Network};
 use crate::places::Kind;
-use crate::sidebar::{Drive, Sidebar, pin_button};
+use crate::sidebar::{Drive, Sidebar};
 use crate::views::{self, format_count};
-use crate::{theme, winfs};
+use crate::{menu, theme, winfs};
 
 /// A tab can show one of these instead of a folder. Their paths start with
 /// `::`, which no real folder can.
@@ -165,22 +166,6 @@ impl Card<'_> {
     }
 }
 
-fn folder_menu(ui: &mut Ui, path: &Path, pinned: bool, actions: &mut Vec<Action>) {
-    if ui.button("Open").clicked() {
-        actions.push(Action::Navigate(path.into()));
-        ui.close();
-    }
-    if ui.button("Open in new tab").clicked() {
-        actions.push(Action::NewTab(path.into()));
-        ui.close();
-    }
-    if ui.button("Copy path").clicked() {
-        ui.ctx().copy_text(path.to_string_lossy().into_owned());
-        ui.close();
-    }
-    pin_button(ui, path, pinned, actions);
-}
-
 fn open_on_click(response: &Response, path: &Path, pinned: bool, actions: &mut Vec<Action>) {
     if response.clicked() {
         actions.push(Action::Navigate(path.into()));
@@ -188,7 +173,7 @@ fn open_on_click(response: &Response, path: &Path, pinned: bool, actions: &mut V
     if response.middle_clicked() {
         actions.push(Action::NewTab(path.into()));
     }
-    response.context_menu(|ui| folder_menu(ui, path, pinned, actions));
+    response.context_menu(|ui| menu::for_place(ui, path, pinned, actions));
 }
 
 fn page_area(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
@@ -290,9 +275,9 @@ fn device_card(
     }
     if let Some(web) = &device.web {
         response.context_menu(|ui| {
-            if ui.button("Open web page").clicked() {
+            menu::prepare(ui);
+            if menu::item(ui, Some(Glyph::Open), "Open web page", "", true).clicked() {
                 actions.push(Action::OpenWeb(web.clone()));
-                ui.close();
             }
         });
     }

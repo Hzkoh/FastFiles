@@ -7,7 +7,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration};
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use fastfiles::app::{FastFiles, Options};
-use fastfiles::{gui_bench::GuiBench, settings, theme, window, winfs};
+use fastfiles::{fileops, gui_bench::GuiBench, settings, theme, window, winfs};
 
 struct App {
     files: FastFiles,
@@ -111,14 +111,14 @@ fn main() -> eframe::Result {
         };
         eframe::run_native("FastFiles", native_options(renderer), Box::new(create))
     };
-    if dx12 {
-        return run(eframe::Renderer::Wgpu);
-    }
-    match run(eframe::Renderer::Glow) {
+    let result = match run(if dx12 { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow }) {
         // Without a working OpenGL driver the window never opened.
         Err(eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_)) => {
             run(eframe::Renderer::Wgpu)
         }
         result => result,
-    }
+    };
+    // Closing the window must not cut off a copy halfway.
+    fileops::wait();
+    result
 }

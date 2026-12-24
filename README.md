@@ -1,7 +1,6 @@
 # FastFiles
 
-A fast, read-only file explorer for Windows, written in Rust with egui.
-It cannot delete, move or rename anything.
+A fast file explorer for Windows, written in Rust with egui.
 
     cargo run --release                         open your home folder
     cargo run --release -- C:\Renders D:\       one tab per folder
@@ -19,6 +18,22 @@ to a shorter one, such as `C:\dev\fastfiles`.
 | Ctrl+L | Type a path |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New / close / next tab |
 | F5 | Refresh |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy, cut and paste files, also to and from Windows Explorer |
+| Ctrl+Shift+C | Copy the path as text |
+| Ctrl+Z | Undo the last file action |
+| Ctrl+A / F2 / Ctrl+Shift+N | Select all / rename / new folder |
+| Delete / Shift+Delete | Recycle Bin / delete permanently, after a question |
+| Alt+Enter | Properties |
+
+## File actions
+
+Copy, move, rename and delete go through the Windows `IFileOperation` API. Windows asks
+before a file is overwritten and shows its own progress window. Where there is no Recycle
+Bin, such as on a NAS or in Linux, FastFiles asks first and says that it is permanent.
+"Show more options" loads the classic Windows menu, in the background.
+
+Gallery shows the photos and videos of your Pictures and Videos folders by month, using
+the date a file was last changed.
 
 ## Sidebar
 
@@ -45,3 +60,7 @@ Numbers longer than 7 digits count as dates or ids, not as frames.
     cargo run --release --bin bench -- load C:\Temp\50k    loading only
     cargo run --release -- --bench C:\Temp\50k             in the real window
     cargo run --release --bin bench -- places network      what the sidebar finds in Windows
+
+## Drawing
+
+The window is drawn with OpenGL. `fastfiles.exe --dx12` uses DirectX 12 instead, to compare.

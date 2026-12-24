@@ -13,11 +13,12 @@ use eframe::egui::{
 use crate::app::Action;
 use crate::folder::{Entry, Folder, ItemId, SortBy};
 use crate::icons::{self, Icon};
-use crate::sidebar::pin_button;
+use crate::menu::{self, Ability};
 use crate::tab::Tab;
 use crate::theme;
 use crate::thumbs::{self, Thumbs};
 use crate::winfs::{self, format_time, path_key};
+use crate::{app, fileops};
 
 const ROW: f32 = 26.0;
 const HEADER: f32 = 28.0;
@@ -89,13 +90,28 @@ pub fn text_elided(ui: &Ui, left: f32, y: f32, width: f32, text: &str, size: f32
     cut
 }
 
+/// What the items need to know about the rest of the app.
+#[derive(Clone, Copy)]
+pub struct Around<'a> {
+    pub pinned: &'a HashSet<String>,
+    /// Files that were cut are drawn fainter.
+    pub cut: &'a HashSet<String>,
+    pub can: Ability,
+}
+
+impl Around<'_> {
+    fn is_cut(&self, tab: &Tab, id: ItemId) -> bool {
+        !self.cut.is_empty() && self.cut.contains(&path_key(&tab.folder.open_path(id)))
+    }
+}
+
 /// Mouse handling shared by list rows and grid tiles.
 fn item_input(
     ui: &Ui,
     rect: Rect,
     tab: &mut Tab,
     id: ItemId,
-    pinned: &HashSet<String>,
+    around: Around,
     actions: &mut Vec<Action>,
 ) -> Response {
     let response = ui.interact(rect, Id::unique(("item", tab.id, id)), Sense::click());
@@ -124,31 +140,7 @@ fn item_input(
     if response.middle_clicked() && is_dir {
         actions.push(Action::NewTab(tab.folder.open_path(id)));
     }
-    response.context_menu(|ui| {
-        if ui.button("Open").clicked() {
-            actions.push(Action::Open(id));
-            ui.close();
-        }
-        if is_dir && ui.button("Open in new tab").clicked() {
-            actions.push(Action::NewTab(tab.folder.open_path(id)));
-            ui.close();
-        }
-        if is_dir {
-            let path = tab.folder.open_path(id);
-            pin_button(ui, &path, pinned.contains(&path_key(&path)), actions);
-        }
-        if ui.button("Copy path").clicked() {
-            ui.ctx().copy_text(tab.folder.open_path(id).to_string_lossy().into_owned());
-            ui.close();
-        }
-        if let Some(sequence) = tab.folder.sequence(id)
-            && !sequence.found.missing.is_empty()
-            && ui.button("Copy missing frames").clicked()
-        {
-            ui.ctx().copy_text(sequence.found.missing_text());
-            ui.close();
-        }
-    });
+    response.context_menu(|ui| menu::for_items(ui, tab, id, around.pinned, around.can, actions));
     response
 }
 
@@ -174,7 +166,7 @@ impl Columns {
     }
 }
 
-pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut Vec<Action>) {
+pub fn list(ui: &mut Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action>) {
     let bar = ui.spacing().scroll.allocated_width();
     let columns = Columns::new(ui.max_rect().left(), ui.available_width() - bar);
     header(ui, tab, &columns, actions);
@@ -192,7 +184,7 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut 
         ui.set_height(tab.order.len() as f32 * ROW);
         let row_rect =
             |i: usize| Rect::from_min_size(pos2(left, top + i as f32 * ROW), vec2(width, ROW));
-        clear_on_click(ui, tab);
+        background(ui, tab, around, actions);
         scroll_to_cursor(ui, tab, row_rect);
 
         tab.columns = 1;
@@ -202,19 +194,95 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut 
         for i in first..last {
             let id = tab.order[i];
             let rect = row_rect(i);
-            let response = item_input(ui, rect, tab, id, pinned, actions);
-            list_row(ui, rect, tab, id, &columns, response.hovered());
+            let response = item_input(ui, rect, tab, id, around, actions);
+            list_row(ui, rect, tab, id, &columns, response.hovered(), around.is_cut(tab, id));
+            if tab.rename.as_ref().is_some_and(|r| r.id == id) {
+                let left = columns.name.0 + PAD + 20.0;
+                let right = columns.name.1 - 4.0;
+                rename_box(ui, Rect::from_x_y_ranges(left..=right, rect.y_range()), tab, actions);
+            }
         }
+        forget_rename(tab, first..last);
     });
 }
 
-/// A click next to the items selects nothing. Call before drawing the items, so
-/// that they are in front.
-fn clear_on_click(ui: &Ui, tab: &mut Tab) {
+fn tile_background(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
+    let (fill, line) = match (selected, hovered) {
+        (true, _) => (theme::SELECTED, Stroke::new(1.0, theme::OUTLINE)),
+        (_, true) => (theme::HOVER, Stroke::NONE),
+        _ => return,
+    };
+    ui.painter().rect(rect, 10.0, fill, line, egui::StrokeKind::Inside);
+}
+
+/// The field for a new name. Enter or a click elsewhere takes it, Escape does not.
+fn rename_box(ui: &mut Ui, rect: Rect, tab: &mut Tab, actions: &mut Vec<Action>) {
+    let Some(rename) = &mut tab.rename else { return };
+    let id = Id::unique("rename");
+    let line = if rename.problem.is_some() { theme::RED } else { theme::OUTLINE };
+    ui.painter().rect(rect, 4.0, theme::FIELD, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    let edit = egui::TextEdit::singleline(&mut rename.text)
+        .id(id)
+        .font(FontId::proportional(13.5))
+        .align(egui::Align2::LEFT_CENTER)
+        .frame(egui::Frame::NONE);
+    let response = ui.put(rect.shrink2(vec2(6.0, 2.0)), edit);
+    if std::mem::take(&mut rename.focus) {
+        response.request_focus();
+        // Without the extension, which usually stays the same.
+        let name = &rename.text;
+        let is_dir = tab.folder.entry(rename.id).is_dir();
+        let stem = name.rfind('.').filter(|&dot| dot > 0 && !is_dir).unwrap_or(name.len());
+        app::set_cursor(ui.ctx(), id, 0, name[..stem].chars().count());
+        return;
+    }
+    if response.changed() {
+        rename.problem = None;
+    }
+    if let Some(problem) = rename.problem {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, id));
+        let galley = painter.layout_no_wrap(problem.into(), FontId::proportional(12.5), theme::TEXT);
+        let area = Rect::from_min_size(rect.left_bottom() + vec2(0.0, 4.0), galley.size() + vec2(16.0, 10.0));
+        painter.rect(area, 6.0, theme::MENU, Stroke::new(1.0, theme::RED), egui::StrokeKind::Inside);
+        painter.galley(area.min + vec2(8.0, 5.0), galley, theme::TEXT);
+    }
+    if !response.lost_focus() {
+        return;
+    }
+    let (escape, enter) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
+    let name = rename.text.trim().to_owned();
+    let same = name == tab.folder.entry(rename.id).name;
+    let problem = fileops::name_problem(&name);
+    if enter && !same && problem.is_some() {
+        rename.problem = problem;
+        response.request_focus();
+        return;
+    }
+    let file = rename.file.clone();
+    tab.rename = None;
+    if !escape && !same && problem.is_none() {
+        actions.push(Action::Rename(file, name));
+    }
+}
+
+/// Scrolling the field out of sight ends it.
+fn forget_rename(tab: &mut Tab, visible: impl IntoIterator<Item = usize>) {
+    if let Some(rename) = &tab.rename
+        && !rename.focus
+        && !visible.into_iter().any(|i| tab.order[i] == rename.id)
+    {
+        tab.rename = None;
+    }
+}
+
+/// The space next to the items. A click selects nothing, a right-click opens the
+/// menu of the folder. Call before drawing the items, so that they are in front.
+pub fn background(ui: &Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action>) {
     let response = ui.interact(ui.clip_rect(), Id::unique(("empty space", tab.id)), Sense::click());
-    if response.clicked() {
+    if response.clicked() || response.secondary_clicked() {
         tab.select_nothing();
     }
+    response.context_menu(|ui| menu::for_folder(ui, around.can, actions));
 }
 
 fn scroll_to_cursor(ui: &Ui, tab: &mut Tab, rect_of: impl Fn(usize) -> Rect) {
@@ -265,13 +333,13 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
     ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
 }
 
-fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hovered: bool) {
+fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hovered: bool, faint: bool) {
     let folder = &tab.folder;
     let entry = folder.entry(id);
     theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), tab.is_selected(id), hovered);
     let y = rect.center().y;
     let left = columns.name.0 + PAD;
-    icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id);
+    icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id, faint);
 
     let mut right = columns.name.1 - 10.0;
     if let Some((frames, missing)) = frame_labels(folder, id) {
@@ -280,7 +348,11 @@ fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hover
             right = text_right(ui, right, y, &missing, theme::WARN) - 10.0;
         }
     }
-    let color = if entry.is_hidden() { theme::WEAK } else { theme::TEXT };
+    let color = match (faint, entry.is_hidden()) {
+        (true, _) => theme::TEXT.gamma_multiply(0.5),
+        (_, true) => theme::WEAK,
+        _ => theme::TEXT,
+    };
     text_elided(ui, left + 26.0, y, right - left - 26.0, &entry.name, 13.5, color);
 
     if let Some((left, right)) = columns.kind {
@@ -296,7 +368,7 @@ fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hover
     }
 }
 
-fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId) {
+fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, faint: bool) {
     let entry = folder.entry(id);
     let icon = if !entry.is_dir() {
         icons::file(entry.ext(), folder.sequence(id).is_some())
@@ -305,7 +377,7 @@ fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId) {
     } else {
         icons::folder(ui, &folder.path_of(entry))
     };
-    icons::paint(ui, rect, icon, if entry.is_hidden() { 0.6 } else { 1.0 });
+    icons::paint(ui, rect, icon, if entry.is_hidden() || faint { 0.5 } else { 1.0 });
 }
 
 fn wants_thumbnail(entry: &Entry) -> bool {
@@ -314,7 +386,7 @@ fn wants_thumbnail(entry: &Entry) -> bool {
 
 /// The thumbnail, or an icon until it is ready. It sits on the bottom edge, next
 /// to the name below it, however wide or tall the image is.
-fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs) {
+fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
     let file = folder.thumbnail_file(id);
     let texture = wants_thumbnail(file)
         .then(|| thumbs.get((folder.path_of(file), file.modified)))
@@ -323,7 +395,7 @@ fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs
         let side = rect.width().min(rect.height());
         // The drawings have some empty space at the bottom themselves.
         let center = pos2(rect.center().x, rect.bottom() - side * 0.44);
-        return icon(ui, Rect::from_center_size(center, vec2(side, side)), folder, id);
+        return icon(ui, Rect::from_center_size(center, vec2(side, side)), folder, id, faint);
     };
     let size = texture.resolution_vec2();
     let mut scale = (rect.width() / size.x).min(rect.height() / size.y);
@@ -334,7 +406,8 @@ fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs
     let size = size * scale;
     let area = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    ui.painter().image(texture.id(), area, uv, Color32::WHITE);
+    let tint = Color32::WHITE.gamma_multiply(if faint { 0.5 } else { 1.0 });
+    ui.painter().image(texture.id(), area, uv, tint);
 }
 
 /// Grid lines below one heading. Without groups there is one without a heading.
@@ -375,7 +448,7 @@ pub fn grid(
     tab: &mut Tab,
     thumbs: &mut Thumbs,
     tile: f32,
-    pinned: &HashSet<String>,
+    around: Around,
     actions: &mut Vec<Action>,
 ) {
     let picture_height = (tile * 0.66).round();
@@ -400,7 +473,7 @@ pub fn grid(
             let y = top + section.top + section.heading() + row as f32 * cell.y;
             Rect::from_min_size(pos2(left + column as f32 * cell.x, y), cell - vec2(GAP, 2.0))
         };
-        clear_on_click(ui, tab);
+        background(ui, tab, around, actions);
         scroll_to_cursor(ui, tab, tile_rect);
 
         tab.columns = columns;
@@ -420,14 +493,15 @@ pub fn grid(
                 heading(ui, pos2(left + 4.0, top + section.top + HEADING / 2.0 + 2.0), &tab.groups[title].title, section.end - section.start);
             }
         }
-        for i in visible {
+        for i in visible.iter().copied() {
             let id = tab.order[i];
             let rect = tile_rect(i);
-            let response = item_input(ui, rect, tab, id, pinned, actions);
-            theme::row_background(ui, rect, tab.is_selected(id), response.hovered());
+            let response = item_input(ui, rect, tab, id, around, actions);
+            let faint = around.is_cut(tab, id);
+            tile_background(ui, rect, tab.is_selected(id), response.hovered());
             let image = Rect::from_min_size(rect.min, vec2(tile, picture_height));
             let image = image.shrink2(vec2(6.0, 0.0)).with_min_y(rect.top() + 6.0);
-            picture(ui, image, &tab.folder, id, thumbs);
+            picture(ui, image, &tab.folder, id, thumbs, faint);
             if let Some((frames, missing)) = frame_labels(&tab.folder, id) {
                 badge(ui, image.left_bottom(), Align2::LEFT_BOTTOM, &frames, theme::TEXT);
                 if let Some(missing) = missing {
@@ -435,18 +509,25 @@ pub fn grid(
                 }
             }
 
+            if tab.rename.as_ref().is_some_and(|r| r.id == id) {
+                let name = rect.with_min_y(rect.top() + picture_height + 1.0);
+                rename_box(ui, name.with_max_y(name.top() + 28.0).shrink2(vec2(3.0, 0.0)), tab, actions);
+                continue;
+            }
+            let color = if faint { theme::TEXT.gamma_multiply(0.5) } else { theme::TEXT };
             let mut job = LayoutJob::simple(
                 tab.folder.entry(id).name.clone(),
                 FontId::proportional(12.5),
-                theme::TEXT,
+                color,
                 tile - 10.0,
             );
             job.wrap.max_rows = 2;
             job.halign = Align::Center;
             let galley = ui.painter().layout_job(job);
             let at = pos2(rect.center().x, rect.top() + picture_height + 3.0);
-            ui.painter().galley(at, galley, theme::TEXT);
+            ui.painter().galley(at, galley, color);
         }
+        forget_rename(tab, visible);
     });
 }
 
@@ -486,7 +567,7 @@ pub fn details(ui: &mut Ui, tab: &Tab, thumbs: &mut Thumbs) {
         vec2(ui.available_width(), (ui.available_width() * 0.7).min(260.0)),
         Sense::hover(),
     );
-    picture(ui, rect, folder, id, thumbs);
+    picture(ui, rect, folder, id, thumbs, false);
     ui.add_space(8.0);
     ui.add(egui::Label::new(egui::RichText::new(&entry.name).size(15.0).strong()).wrap());
     ui.add_space(4.0);

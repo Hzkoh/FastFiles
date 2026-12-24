@@ -17,6 +17,7 @@ use crate::pages::Page;
 use crate::places::{self, Kind, Place, Probe, Status};
 use crate::settings::Settings;
 use crate::winfs::path_key;
+use crate::menu;
 use crate::{folder, tab, theme, views, winfs};
 
 /// After this long without an answer, a place counts as offline.
@@ -402,12 +403,20 @@ impl Sidebar {
     /// The name of a drive, share, cloud folder or distro. Its folder name can
     /// be meaningless: Synology Drive lives in a folder called "1".
     pub fn name_of(&self, path: &Path) -> Option<&str> {
+        self.named_row(path).map(|row| row.label.as_str())
+    }
+
+    pub fn icon_of(&self, path: &Path) -> Option<Icon> {
+        self.named_row(path).map(|row| row.icon)
+    }
+
+    fn named_row(&self, path: &Path) -> Option<&Row> {
         let key = path_key(path);
         let named = |r: &&Row| {
             r.depth == 0 && r.key == key && !matches!(r.section, Section::Top | Section::QuickAccess)
                 || r.kind == RowKind::Item(Kind::Cloud) && r.key == key
         };
-        self.rows.iter().find(named).map(|r| r.label.as_str())
+        self.rows.iter().find(named)
     }
 
     fn is_open(&self, section: Section, settings: &Settings) -> bool {
@@ -791,20 +800,7 @@ fn draw_item(ui: &egui::Ui, rect: Rect, row: &Row, state: ItemState, actions: &m
     let left = icon.right() + 8.0;
     let cut = views::text_elided(ui, left, y, right - left, &row.label, 13.0, color);
 
-    response.context_menu(|ui| {
-        if ui.button("Open in new tab").clicked() {
-            actions.push(Action::NewTab(row.path.clone()));
-            ui.close();
-        }
-        if Page::of(&row.path).is_some() {
-            return;
-        }
-        if ui.button("Copy path").clicked() {
-            ui.ctx().copy_text(row.path.to_string_lossy().into_owned());
-            ui.close();
-        }
-        pin_button(ui, &row.path, state.pinned, actions);
-    });
+    response.context_menu(|ui| menu::for_place(ui, &row.path, state.pinned, actions));
     if response.middle_clicked() {
         actions.push(Action::NewTab(row.path.clone()));
     }
@@ -820,15 +816,6 @@ fn draw_item(ui: &egui::Ui, rect: Rect, row: &Row, state: ItemState, actions: &m
         false => Click::None,
         true if has_arrow && on_arrow => Click::Arrow,
         true => Click::Open,
-    }
-}
-
-/// Shared with the right-click menu of the file list.
-pub fn pin_button(ui: &mut egui::Ui, path: &Path, pinned: bool, actions: &mut Vec<Action>) {
-    let text = if pinned { "Unpin from Quick access" } else { "Pin to Quick access" };
-    if ui.button(text).clicked() {
-        actions.push(if pinned { Action::Unpin(path.into()) } else { Action::Pin(path.into()) });
-        ui.close();
     }
 }
 

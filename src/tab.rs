@@ -23,6 +23,16 @@ pub enum Login {
     Waiting,
 }
 
+/// A name that is being changed in the list.
+pub struct Rename {
+    pub id: ItemId,
+    pub file: PathBuf,
+    pub text: String,
+    /// Take the keyboard in the next frame.
+    pub focus: bool,
+    pub problem: Option<&'static str>,
+}
+
 pub struct Tab {
     pub id: u64,
     pub path: PathBuf,
@@ -40,13 +50,22 @@ pub struct Tab {
     /// Change this only through the methods below.
     selection: HashSet<ItemId>,
     selected_size: u64,
+    selected_folder: bool,
+    selected_sequence: bool,
     /// Where a range that is selected with Shift starts.
     anchor: Option<ItemId>,
     pub scroll_to_cursor: bool,
     /// Select these items as soon as they are loaded.
     select: HashSet<String>,
+    pub rename: Option<Rename>,
+    /// Rename what `select` selects, for a new folder.
+    pub rename_next: bool,
 
     pub loading: bool,
+    /// Reloading: the old contents stay until everything is there.
+    quiet: bool,
+    /// Of the drive this folder is on.
+    pub space: Option<winfs::Space>,
     pub started: Instant,
     pub error: Option<String>,
     pub login: Login,
@@ -94,10 +113,16 @@ impl Tab {
             cursor: None,
             selection: HashSet::new(),
             selected_size: 0,
+            selected_folder: false,
+            selected_sequence: false,
             anchor: None,
             scroll_to_cursor: false,
             select: HashSet::new(),
+            rename: None,
+            rename_next: false,
             loading: false,
+            quiet: false,
+            space: None,
             started: Instant::now(),
             error: None,
             login: Login::No,
@@ -145,6 +170,19 @@ impl Tab {
         self.selected_size
     }
 
+    /// Whether folders and sequences are selected.
+    pub fn selected_kinds(&self) -> (bool, bool) {
+        (self.selected_folder, self.selected_sequence)
+    }
+
+    /// Opens the name of the selected item for typing.
+    pub fn start_rename(&mut self) {
+        let Some(id) = self.single().filter(|&id| self.folder.sequence(id).is_none()) else { return };
+        let (file, text) = (self.folder.open_path(id), self.folder.entry(id).name.clone());
+        self.rename = Some(Rename { id, file, text, focus: true, problem: None });
+        self.scroll_to_cursor = true;
+    }
+
     /// The selected items that are visible, from top to bottom.
     pub fn selected(&self) -> Vec<ItemId> {
         match self.selection.len() {
@@ -160,6 +198,8 @@ impl Tab {
 
     fn set_selection(&mut self, selection: HashSet<ItemId>) {
         self.selected_size = selection.iter().map(|&id| self.folder.entry(id).size).sum();
+        self.selected_folder = selection.iter().any(|&id| self.folder.entry(id).is_dir());
+        self.selected_sequence = selection.iter().any(|&id| self.folder.sequence(id).is_some());
         self.selection = selection;
     }
 
@@ -281,6 +321,11 @@ impl Tab {
         self.login_asked = false;
         self.device = None;
         self.params.filter.clear();
+        self.params.kind = None;
+        self.rename = None;
+        self.rename_next = false;
+        self.quiet = false;
+        self.space = None;
         self.cursor = None;
         self.select_nothing();
         self.stats = None;
@@ -291,6 +336,7 @@ impl Tab {
 
     /// Reloads, showing the old contents until the new ones are ready.
     pub fn refresh(&mut self, env: &Env) {
+        self.quiet = !self.folder.entries.is_empty();
         self.start_load(env);
     }
 
@@ -324,13 +370,19 @@ impl Tab {
                 folder::load(&path, &params, &cancel, on_partial)
             };
             if !cancel.load(Ordering::Relaxed) {
+                let real = result.is_ok() && Page::of(&path).is_none();
                 env.send(Msg::Folder { tab, load_gen, result });
+                if real {
+                    env.send(Msg::Space { tab, load_gen, space: winfs::space(&path) });
+                }
             }
         });
     }
 
     pub fn on_loaded(&mut self, load_gen: u64, result: io::Result<Loaded>, env: &Env) {
-        if load_gen != self.load_gen {
+        // While reloading, half a list would only make the items jump.
+        let partial = matches!(&result, Ok(loaded) if !loaded.complete);
+        if load_gen != self.load_gen || (partial && self.quiet) {
             return drop_later(result);
         }
         match result {
@@ -340,6 +392,7 @@ impl Tab {
                 self.login = login_for(&error, &self.path);
                 self.show_view(View::default());
                 self.cursor = None;
+                self.rename = None;
                 self.select_nothing();
                 drop_later(std::mem::take(&mut self.folder));
             }
@@ -349,6 +402,7 @@ impl Tab {
                 let key = |id: &ItemId| self.folder.key(*id).into_owned();
                 let keep: HashSet<String> = self.selection.iter().map(key).collect();
                 let cursor: HashSet<String> = self.cursor.iter().map(key).collect();
+                let renaming: HashSet<String> = self.rename.iter().map(|r| key(&r.id)).collect();
                 drop_later(std::mem::replace(&mut self.folder, loaded.folder));
                 self.show_view(loaded.view);
                 self.stats = Some(loaded.stats);
@@ -365,7 +419,16 @@ impl Tab {
                     self.set_selection(wanted);
                     self.scroll_to_cursor = true;
                 }
+                if let Some(rename) = &mut self.rename {
+                    match self.folder.find(&renaming).into_iter().next() {
+                        Some(id) => rename.id = id,
+                        None => self.rename = None,
+                    }
+                }
                 self.drop_invisible();
+                if loaded.complete && std::mem::take(&mut self.rename_next) {
+                    self.start_rename();
+                }
                 self.scroll_to_cursor |= first && self.cursor.is_some();
                 if loaded.complete {
                     self.loading = false;
@@ -395,6 +458,12 @@ impl Tab {
                 env.send(Msg::View { tab, view_gen, view });
             }
         });
+    }
+
+    pub fn on_space(&mut self, load_gen: u64, space: Option<winfs::Space>) {
+        if load_gen == self.load_gen {
+            self.space = space;
+        }
     }
 
     pub fn on_view(&mut self, view_gen: u64, view: View) {

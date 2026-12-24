@@ -103,7 +103,10 @@ pub fn set_known_folders(ctx: &egui::Context, known: HashMap<String, Icon>) {
 
 fn draw(icon: Icon, pixels: u32) -> ColorImage {
     let (full, small) = icon.sources();
-    let source = if pixels <= SMALL { small } else { full };
+    rasterize(if pixels <= SMALL { small } else { full }, pixels)
+}
+
+pub fn rasterize(source: &[u8], pixels: u32) -> ColorImage {
     let tree = usvg::Tree::from_data(source, &usvg::Options::default(), &usvg::Resolvers::default()).expect("broken icon");
     let mut image = Pixmap::new(pixels, pixels).expect("icon without a size");
     let scale = pixels as f32 / tree.size().width();

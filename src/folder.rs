@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use crate::icons::{self, Icon};
 use crate::sequence::{self, Found};
 use crate::winfs::{self, ATTR_CLOUD_ONLY, ATTR_DIRECTORY, ATTR_HIDDEN, RawEntry};
 
@@ -246,11 +247,61 @@ impl SortBy {
     }
 }
 
+/// For the filter menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileKind {
+    Folders,
+    Images,
+    Videos,
+    Audio,
+    Documents,
+    Archives,
+    Models,
+}
+
+impl FileKind {
+    pub const ALL: [Self; 7] =
+        [Self::Folders, Self::Images, Self::Videos, Self::Audio, Self::Documents, Self::Archives, Self::Models];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folders => "Folders",
+            Self::Images => "Images",
+            Self::Videos => "Videos",
+            Self::Audio => "Audio",
+            Self::Documents => "Documents",
+            Self::Archives => "Archives",
+            Self::Models => "3D files",
+        }
+    }
+
+    fn contains(self, entry: &Entry) -> bool {
+        let icon = || icons::file(entry.ext(), false);
+        if entry.is_dir() {
+            return self == Self::Folders;
+        }
+        match self {
+            Self::Folders => false,
+            Self::Images => icon() == Icon::FileImage,
+            Self::Videos => icon() == Icon::FileVideo,
+            Self::Audio => icon() == Icon::FileAudio,
+            Self::Archives => icon() == Icon::FileZip,
+            Self::Models => icon() == Icon::File3d,
+            Self::Documents => matches!(
+                entry.ext(),
+                "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "xls" | "xlsx" | "ods" | "csv" | "ppt"
+                    | "pptx" | "odp" | "epub"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ViewParams {
     pub sort: SortBy,
     pub descending: bool,
     pub filter: String,
+    pub kind: Option<FileKind>,
     pub group_sequences: bool,
     pub show_hidden: bool,
 }
@@ -261,9 +312,16 @@ impl Default for ViewParams {
             sort: SortBy::Name,
             descending: false,
             filter: String::new(),
+            kind: None,
             group_sequences: true,
             show_hidden: false,
         }
+    }
+}
+
+impl ViewParams {
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.is_empty() || self.kind.is_some()
     }
 }
 
@@ -346,6 +404,9 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
     let visible = |&id: &ItemId| {
         let entry = folder.entry(id);
         if entry.is_hidden() && !params.show_hidden {
+            return false;
+        }
+        if params.kind.is_some_and(|kind| !kind.contains(entry)) {
             return false;
         }
         match folder.sequence(id) {

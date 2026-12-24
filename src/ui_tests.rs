@@ -9,6 +9,7 @@ use eframe::egui::{
 
 use crate::app::{Action, FastFiles, Msg, Options};
 use crate::icons::Icon;
+use crate::menu::Command;
 use crate::network::{Group, test_device};
 use crate::pages::Page;
 use crate::places::{Kind, Place, Probe, Status};
@@ -53,6 +54,7 @@ struct Ui {
     ctx: egui::Context,
     app: FastFiles,
     time: f64,
+    width: f32,
     /// Label and position of everything on screen in the last frame.
     nodes: Vec<(String, Rect)>,
 }
@@ -69,7 +71,7 @@ impl Ui {
         };
         let mut app = FastFiles::new(&ctx, options);
         app.launch_files = false;
-        let mut ui = Self { ctx, app, time: 0.0, nodes: Vec::new() };
+        let mut ui = Self { ctx, app, time: 0.0, width: 1280.0, nodes: Vec::new() };
         ui.settle();
         ui
     }
@@ -77,7 +79,7 @@ impl Ui {
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.016;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 800.0))),
             time: Some(self.time),
             focused: true,
             events,
@@ -190,7 +192,7 @@ fn browse_with_mouse_and_history() {
     assert_eq!(ui.path(), dir.0.join("alpha"));
     ui.key(Modifiers::ALT, Key::ArrowUp);
     assert_eq!(ui.path(), dir.0);
-    ui.click("←", 1);
+    ui.click("Back", 1);
     assert_eq!(ui.path(), dir.0.join("alpha"));
 
     // Breadcrumb of the parent folder.
@@ -328,7 +330,7 @@ impl Ui {
     }
 
     fn in_sidebar(&self, label: &str) -> Rect {
-        let found = self.nodes.iter().find(|(l, r)| l == label && r.left() < 200.0 && r.top() > 76.0);
+        let found = self.nodes.iter().find(|(l, r)| l == label && r.left() < 200.0 && r.top() > 145.0);
         found.unwrap_or_else(|| panic!("{label:?} is not in the sidebar: {:?}", self.nodes)).1
     }
 
@@ -459,7 +461,7 @@ fn one_highlight_and_expanding() {
     assert_eq!(current(&mut ui), Some((Section::ThisPc, "Root".into())));
 
     // The arrow opens the drive without leaving the current folder.
-    let root = ui.nodes.iter().find(|(l, r)| l == "Root" && r.top() > 76.0).unwrap().1;
+    let root = ui.nodes.iter().find(|(l, r)| l == "Root" && r.top() > 145.0).unwrap().1;
     ui.click_at(root.left_center() + vec2(16.0, 0.0), 1);
     ui.wait_for(|app| app.sidebar.labels().contains(&"beta".into()));
     ui.settle();
@@ -468,7 +470,7 @@ fn one_highlight_and_expanding() {
     // The same folder is listed twice. The one that was clicked is highlighted.
     let nodes = ui.nodes.clone();
     let left = |label: &str| {
-        nodes.iter().filter(|(l, r)| l == label && r.left() < 200.0 && r.top() > 76.0).map(|n| n.1).next().unwrap()
+        nodes.iter().filter(|(l, r)| l == label && r.left() < 200.0 && r.top() > 145.0).map(|n| n.1).next().unwrap()
     };
     ui.click_at(left("alpha").center(), 1);
     assert_eq!(ui.path(), alpha);
@@ -749,4 +751,233 @@ fn gallery_collects_by_month() {
     ui.key(Modifiers::ALT, Key::ArrowLeft);
     assert!(!ui.app.tab().grid);
     assert_eq!(ui.rows()[..2], ["alpha", "beta"]);
+}
+
+impl Ui {
+    /// Waits for file operations and for the folder to show their result.
+    fn wait_for_jobs(&mut self) {
+        self.wait_for(|app| app.jobs == 0);
+        self.settle();
+    }
+
+    fn can(&self, command: Command) -> bool {
+        self.app.ability().allows(command)
+    }
+}
+
+#[test]
+fn new_rename_delete_and_undo() {
+    let dir = TempDir::new("files");
+    let mut ui = Ui::new(&dir.0);
+    assert!(ui.can(Command::NewFolder) && !ui.can(Command::Delete) && !ui.can(Command::Undo));
+    ui.click("New", 1);
+    ui.click("Folder", 1);
+    ui.wait_for_jobs();
+    // The new folder is there, and its name can be typed right away.
+    assert!(dir.0.join("New folder").is_dir());
+    assert_eq!(ui.selected().as_deref(), Some("New folder"));
+    ui.type_text("my stuff");
+    assert_eq!(ui.app.tab().params.filter, "", "typed into the name, not into the search");
+    ui.key(Modifiers::NONE, Key::Enter);
+    ui.wait_for_jobs();
+    assert!(dir.0.join("my stuff").is_dir() && !dir.0.join("New folder").exists());
+    assert_eq!(ui.selected().as_deref(), Some("my stuff"));
+    ui.key(Modifiers::CTRL, Key::Z);
+    ui.wait_for_jobs();
+    assert!(dir.0.join("New folder").is_dir());
+    ui.key(Modifiers::CTRL, Key::Z);
+    ui.wait_for_jobs();
+    assert_eq!(ui.rows().len(), 6);
+
+    // F2 selects the name without its extension. Escape changes nothing.
+    ui.click("red.txt", 1);
+    ui.key(Modifiers::NONE, Key::F2);
+    ui.type_text("x");
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.tab().rename.is_none() && dir.0.join("red.txt").exists());
+    ui.key(Modifiers::NONE, Key::F2);
+    ui.type_text("a?");
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.tab().rename.as_ref().unwrap().problem.is_some());
+    ui.key(Modifiers::NONE, Key::Backspace);
+    ui.key(Modifiers::NONE, Key::Enter);
+    ui.wait_for_jobs();
+    assert!(dir.0.join("a.txt").exists() && !dir.0.join("red.txt").exists());
+    // An existing name is refused, and nothing is overwritten.
+    ui.key(Modifiers::NONE, Key::F2);
+    ui.type_text("blue");
+    ui.key(Modifiers::NONE, Key::Enter);
+    ui.wait_for_jobs();
+    assert_eq!(std::fs::read_to_string(dir.0.join("blue.txt")).unwrap(), "blue.txt");
+    assert!(dir.0.join("a.txt").exists());
+
+    // Delete takes all frames of the sequence, and undo brings them back.
+    ui.click("frame_0001-0005.png", 1);
+    assert!(!ui.can(Command::Rename));
+    ui.key(Modifiers::NONE, Key::Delete);
+    ui.wait_for_jobs();
+    assert!(!dir.0.join("frame_0001.png").exists() && !dir.0.join("frame_0005.png").exists());
+    ui.key(Modifiers::CTRL, Key::Z);
+    ui.wait_for_jobs();
+    assert!(dir.0.join("frame_0001.png").exists() && dir.0.join("frame_0005.png").exists());
+}
+
+#[test]
+fn permanent_delete_asks_first() {
+    let dir = TempDir::new("forever");
+    let mut ui = Ui::new(&dir.0);
+    let file = dir.0.join("blue.txt");
+    ui.click("blue.txt", 1);
+    ui.app.act(Action::Do(Command::DeleteForever));
+    ui.settle();
+    assert!(ui.shows("Delete permanently?") && ui.shows("This is permanent. You can't undo it."));
+    // No key gets through to the files, and Enter means Cancel.
+    ui.key(Modifiers::NONE, Key::Delete);
+    assert_eq!(ui.app.jobs, 0);
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.confirm.is_none() && file.exists());
+
+    ui.app.act(Action::Do(Command::DeleteForever));
+    ui.settle();
+    ui.click("Cancel", 1);
+    assert!(ui.app.confirm.is_none() && file.exists());
+    ui.app.act(Action::Do(Command::DeleteForever));
+    ui.settle();
+    ui.click("Delete permanently", 1);
+    ui.wait_for_jobs();
+    assert!(!file.exists() && ui.app.undo.is_empty());
+}
+
+#[test]
+fn delete_on_a_network_folder_asks_first() {
+    let dir = TempDir::new("share");
+    let text = dir.0.to_string_lossy().into_owned();
+    let share = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+    let mut ui = Ui::new(&share);
+    if ui.app.tab().error.is_some() {
+        return; // This PC does not share its drives.
+    }
+    ui.click("red.txt", 1);
+    ui.key(Modifiers::NONE, Key::Delete);
+    ui.wait_for_jobs();
+    assert!(ui.shows("This is on a network location, which has no Recycle Bin."));
+    assert!(dir.0.join("red.txt").exists());
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.confirm.is_none() && dir.0.join("red.txt").exists());
+}
+
+#[test]
+fn tabs_with_the_mouse() {
+    let dir = TempDir::new("tabmouse");
+    let mut ui = Ui::new(&dir.0);
+    ui.app.act(Action::NewTab(dir.0.join("alpha")));
+    ui.app.act(Action::NewTab(dir.0.join("beta")));
+    ui.settle();
+    let names = |ui: &Ui| ui.app.tabs.iter().map(|t| t.title()).collect::<Vec<_>>()[1..].to_vec();
+    assert_eq!(names(&ui), ["alpha", "beta"]);
+    let tab = |ui: &Ui, name: &str| ui.nodes.iter().find(|(l, r)| l == name && r.top() < 40.0).unwrap().1;
+
+    // Drag beta to the front of alpha.
+    let (from, to) = (tab(&ui, "beta").center(), tab(&ui, "alpha").center());
+    let button = |pos, pressed| {
+        let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+        Event::PointerButton { pos, button, pressed, modifiers }
+    };
+    ui.frame(vec![Event::PointerMoved(from)]);
+    ui.frame(vec![button(from, true)]);
+    for step in 1..=10 {
+        ui.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 10.0))]);
+    }
+    ui.frame(vec![button(to, false)]);
+    ui.settle();
+    assert_eq!(names(&ui), ["beta", "alpha"]);
+    assert_eq!(ui.path(), dir.0.join("beta"));
+
+    // The X shows up under the mouse. The middle button closes as well.
+    let alpha = tab(&ui, "alpha");
+    ui.frame(vec![Event::PointerMoved(alpha.center())]);
+    ui.settle();
+    ui.click("Close alpha", 1);
+    assert_eq!(ui.app.tabs.len(), 2);
+    let pos = tab(&ui, "beta").center();
+    ui.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let (button, modifiers) = (PointerButton::Middle, Modifiers::NONE);
+        ui.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+    }
+    ui.settle();
+    assert_eq!(ui.app.tabs.len(), 1);
+    ui.click("New tab", 1);
+    assert_eq!(ui.app.tabs.len(), 2);
+}
+
+#[test]
+fn narrow_windows_move_buttons_into_more() {
+    let dir = TempDir::new("narrow");
+    let mut ui = Ui::new(&dir.0);
+    let all = ["New", "Cut", "Copy", "Paste", "Rename", "Share", "Delete", "Sort", "View", "Filter", "More"];
+    let right = ["Sequences", "List", "Grid", "Details"];
+    for width in [1280.0, 900.0, 640.0] {
+        ui.width = width;
+        ui.settle();
+        let shown: Vec<Rect> = all
+            .iter()
+            .chain(&right)
+            .filter_map(|name| ui.nodes.iter().find(|(l, r)| l == name && (95.0..102.0).contains(&r.top())))
+            .map(|(_, rect)| *rect)
+            .collect();
+        // Nothing overlaps or sticks out.
+        for (i, a) in shown.iter().enumerate() {
+            assert!(a.left() >= 0.0 && a.right() <= width, "{a:?} at {width}");
+            assert!(shown[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "overlap at {width}");
+        }
+        assert_eq!(shown.len() == all.len() + right.len(), width == 1280.0, "at {width}");
+    }
+    assert!(!ui.shows("Filter") && ui.shows("More"));
+    ui.click("blue.txt", 1);
+    ui.click("More", 1);
+    ui.click("Sort", 1);
+    ui.click("Descending", 1);
+    assert!(ui.app.tab().params.descending);
+}
+
+#[test]
+fn right_click_menus() {
+    let dir = TempDir::new("menus");
+    let mut ui = Ui::new(&dir.0);
+    ui.click_right("blue.txt");
+    assert!(ui.shows("Open with…") && ui.shows("Show more options") && ui.shows("Properties"));
+    // Only folders can be pinned.
+    assert!(!ui.shows("Pin to Quick access"));
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.click_right("alpha");
+    assert!(ui.shows("Pin to Quick access"));
+    ui.click("Open in new tab", 1);
+    assert_eq!((ui.app.tabs.len(), ui.path()), (2, dir.0.join("alpha")));
+
+    // The menu of the folder itself, below the last row.
+    let pos = pos2(600.0, 600.0);
+    ui.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+        ui.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+    }
+    ui.settle();
+    ui.click("New text document", 1);
+    ui.wait_for_jobs();
+    assert!(dir.0.join("alpha").join("New Text Document.txt").exists());
+}
+
+#[test]
+fn filter_by_kind() {
+    let dir = TempDir::new("kinds");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("Filter", 1);
+    ui.click("Images", 1);
+    assert_eq!(ui.rows(), ["frame_0001-0005.png"]);
+    // The menu is still open, for a second thought.
+    ui.click("Folders", 1);
+    assert_eq!(ui.rows(), ["alpha", "beta"]);
+    ui.click("Everything", 1);
+    assert_eq!(ui.rows().len(), 6);
 }
