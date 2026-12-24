@@ -12,6 +12,7 @@ use eframe::egui::{
 
 use crate::app::Action;
 use crate::folder::{Entry, Folder, ItemId, SortBy};
+use crate::glyphs::{self, Glyph};
 use crate::icons::{self, Icon};
 use crate::menu::{self, Ability};
 use crate::tab::Tab;
@@ -181,17 +182,17 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action
     area.show_viewport(ui, |ui, view| {
         let (top, left) = (ui.max_rect().top(), ui.max_rect().left());
         let width = ui.available_width();
-        ui.set_height(tab.order.len() as f32 * ROW);
-        let row_rect =
-            |i: usize| Rect::from_min_size(pos2(left, top + i as f32 * ROW), vec2(width, ROW));
+        let lines = Lines::new(tab, 1, ROW, 34.0);
+        ui.set_height(lines.height);
+        let row_rect = |i: usize| Rect::from_min_size(pos2(left, top + lines.place(i).0), vec2(width, ROW));
         background(ui, tab, around, actions);
         scroll_to_cursor(ui, tab, row_rect);
 
         tab.columns = 1;
         tab.page = ((view.height() / ROW) as usize).max(1);
-        let last = ((view.bottom() / ROW).ceil() as usize).min(tab.order.len());
-        let first = ((view.top() / ROW) as usize).min(last);
-        for i in first..last {
+        lines.headings(ui, tab, view, Rect::from_min_size(pos2(left, top), vec2(width, 0.0)), around, actions);
+        let visible = lines.visible(view);
+        for i in visible.iter().copied() {
             let id = tab.order[i];
             let rect = row_rect(i);
             let response = item_input(ui, rect, tab, id, around, actions);
@@ -202,7 +203,7 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Action
                 rename_box(ui, Rect::from_x_y_ranges(left..=right, rect.y_range()), tab, actions);
             }
         }
-        forget_rename(tab, first..last);
+        forget_rename(tab, visible);
     });
 }
 
@@ -410,36 +411,90 @@ fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs
     ui.painter().image(texture.id(), area, uv, tint);
 }
 
-/// Grid lines below one heading. Without groups there is one without a heading.
+/// Lines of items below one heading. Without groups there is one without a heading.
 struct Section {
     /// Items `start..end`.
     start: usize,
     end: usize,
-    /// Of the heading.
+    /// Of the heading, and of the first line below it.
     top: f32,
-    title: Option<usize>,
+    lines_top: f32,
 }
 
-const HEADING: f32 = 40.0;
-
-fn sections(tab: &Tab, columns: usize, line: f32) -> (Vec<Section>, f32) {
-    let starts: Vec<usize> = if tab.groups.is_empty() { vec![0] } else { tab.groups.iter().map(|g| g.start).collect() };
-    let mut top = 0.0;
-    let list = (0..starts.len())
-        .map(|i| {
-            let (start, end) = (starts[i], starts.get(i + 1).copied().unwrap_or(tab.order.len()));
-            let title = (!tab.groups.is_empty()).then_some(i);
-            let section = Section { start, end, top, title };
-            top += (end - start).div_ceil(columns) as f32 * line + section.heading();
-            section
-        })
-        .collect();
-    (list, top)
+/// Where everything is, for the list and for the grid.
+struct Lines {
+    sections: Vec<Section>,
+    columns: usize,
+    /// Height of one line.
+    line: f32,
+    height: f32,
 }
 
-impl Section {
-    fn heading(&self) -> f32 {
-        if self.title.is_some() { HEADING } else { 0.0 }
+impl Lines {
+    fn new(tab: &Tab, columns: usize, line: f32, heading: f32) -> Self {
+        let (starts, heading) = match tab.groups.is_empty() {
+            true => (vec![0], 0.0),
+            false => (tab.groups.iter().map(|g| g.start).collect(), heading),
+        };
+        let mut height = 0.0;
+        let sections = (0..starts.len())
+            .map(|i| {
+                let (start, end) = (starts[i], starts.get(i + 1).copied().unwrap_or(tab.order.len()));
+                let section = Section { start, end, top: height, lines_top: height + heading };
+                height = section.lines_top + (end - start).div_ceil(columns) as f32 * line;
+                section
+            })
+            .collect();
+        Self { sections, columns, line, height }
+    }
+
+    /// The top of an item, and its column.
+    fn place(&self, i: usize) -> (f32, usize) {
+        let section = &self.sections[self.sections.partition_point(|s| s.start <= i).max(1) - 1];
+        let i = i - section.start;
+        (section.lines_top + (i / self.columns) as f32 * self.line, i % self.columns)
+    }
+
+    fn visible(&self, view: Rect) -> Vec<usize> {
+        let mut visible = Vec::new();
+        for section in &self.sections {
+            let line_at = |y: f32| ((y - section.lines_top) / self.line).max(0.0);
+            let last = (section.start + line_at(view.bottom()).ceil() as usize * self.columns).min(section.end);
+            let first = (section.start + line_at(view.top()) as usize * self.columns).min(last);
+            visible.extend(first..last);
+        }
+        visible
+    }
+
+    /// Draws the headings. A click opens or closes the group.
+    fn headings(&self, ui: &Ui, tab: &Tab, view: Rect, area: Rect, around: Around, actions: &mut Vec<Action>) {
+        for (section, group) in self.sections.iter().zip(&tab.groups) {
+            if section.top >= view.bottom() || section.lines_top <= view.top() {
+                continue;
+            }
+            let rect = area.with_min_y(area.top() + section.top).with_max_y(area.top() + section.lines_top);
+            let rect = rect.shrink2(vec2(4.0, 3.0));
+            let response = ui.interact(rect, Id::unique(("heading", tab.id, group.key)), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, group.open, &group.title)
+            });
+            if response.hovered() {
+                ui.painter().rect_filled(rect, 6.0, theme::HOVER);
+            }
+            let y = rect.center().y;
+            let arrow = if group.open { Glyph::ChevronDown } else { Glyph::ChevronRight };
+            glyphs::paint(ui, pos2(rect.left() + 14.0, y), 12.0, arrow, theme::WEAK);
+            let font = FontId::proportional(14.5);
+            let at = pos2(rect.left() + 28.0, y);
+            let title = ui.painter().text(at, Align2::LEFT_CENTER, &group.title, font, theme::TEXT);
+            let at = pos2(title.right() + 10.0, y);
+            let font = FontId::proportional(12.5);
+            ui.painter().text(at, Align2::LEFT_CENTER, format_count(group.count), font, theme::WEAK);
+            if response.clicked() {
+                actions.push(Action::ToggleGroup(group.key));
+            }
+            response.context_menu(|ui| menu::for_folder(ui, around.can, actions));
+        }
     }
 }
 
@@ -465,34 +520,20 @@ pub fn grid(
     area.show_viewport(ui, |ui, view| {
         let (top, left) = (ui.max_rect().top(), ui.max_rect().left() + GAP);
         let columns = (((ui.available_width() - GAP) / cell.x) as usize).max(1);
-        let (sections, height) = sections(tab, columns, cell.y);
-        ui.set_height(height);
+        let lines = Lines::new(tab, columns, cell.y, 40.0);
+        ui.set_height(lines.height);
         let tile_rect = |i: usize| {
-            let section = &sections[sections.partition_point(|s| s.start <= i).max(1) - 1];
-            let (row, column) = ((i - section.start) / columns, (i - section.start) % columns);
-            let y = top + section.top + section.heading() + row as f32 * cell.y;
-            Rect::from_min_size(pos2(left + column as f32 * cell.x, y), cell - vec2(GAP, 2.0))
+            let (y, column) = lines.place(i);
+            Rect::from_min_size(pos2(left + column as f32 * cell.x, top + y), cell - vec2(GAP, 2.0))
         };
         background(ui, tab, around, actions);
         scroll_to_cursor(ui, tab, tile_rect);
 
         tab.columns = columns;
         tab.page = ((view.height() / cell.y) as usize).max(1) * columns;
-        let mut visible = Vec::new();
-        for section in &sections {
-            let lines_top = section.top + section.heading();
-            let line_at = |y: f32| ((y - lines_top) / cell.y).max(0.0);
-            let last = section.start + (line_at(view.bottom()).ceil() as usize * columns);
-            let last = last.min(section.end);
-            let first = (section.start + line_at(view.top()) as usize * columns).min(last);
-            visible.extend(first..last);
-            if let Some(title) = section.title
-                && section.top < view.bottom()
-                && lines_top > view.top()
-            {
-                heading(ui, pos2(left + 4.0, top + section.top + HEADING / 2.0 + 2.0), &tab.groups[title].title, section.end - section.start);
-            }
-        }
+        let area = Rect::from_min_size(ui.max_rect().min, vec2(ui.available_width(), 0.0));
+        lines.headings(ui, tab, view, area, around, actions);
+        let visible = lines.visible(view);
         for i in visible.iter().copied() {
             let id = tab.order[i];
             let rect = tile_rect(i);
@@ -529,15 +570,6 @@ pub fn grid(
         }
         forget_rename(tab, visible);
     });
-}
-
-fn heading(ui: &Ui, at: egui::Pos2, title: &str, count: usize) {
-    let title_rect = ui.painter().text(at, Align2::LEFT_CENTER, title, FontId::proportional(15.0), theme::TEXT);
-    let right = pos2(title_rect.right() + 10.0, at.y);
-    ui.painter().text(right, Align2::LEFT_CENTER, format_count(count), FontId::proportional(12.5), theme::WEAK);
-    // So that screen readers and tests can find it.
-    let response = ui.interact(title_rect, Id::unique(("heading", title)), Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
 }
 
 fn badge(ui: &Ui, at: egui::Pos2, anchor: Align2, text: &str, color: Color32) {

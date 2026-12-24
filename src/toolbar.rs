@@ -10,12 +10,12 @@ use eframe::egui::{
 };
 
 use crate::app::{Action, FastFiles, filter_id, home, set_cursor};
-use crate::folder::{FileKind, SortBy};
+use crate::folder::{FileKind, GroupBy, SortBy};
 use crate::glyphs::{self, Glyph};
 use crate::icons::{self, Icon};
 use crate::menu::{self, Ability, Command};
 use crate::pages::Page;
-use crate::tab::folder_label;
+use crate::tab::{Place, folder_label};
 use crate::{theme, views, window, winfs};
 
 pub const TITLE_BAR: f32 = 46.0;
@@ -667,6 +667,24 @@ impl FastFiles {
         }
         if before != (tab.params.sort, tab.params.descending) {
             tab.update_view(&self.env);
+        }
+        menu::divider(ui);
+        menu::caption(ui, "Group by");
+        for group in GroupBy::ALL {
+            if menu::check(ui, group.label(), tab.params.group == group).clicked() {
+                tab.group_by(group, &self.env);
+                let settings = &mut self.settings.data;
+                match tab.place {
+                    Place::Folder => settings.group_folders = group,
+                    Place::Downloads => settings.group_downloads = group,
+                    // Always starts with months.
+                    Place::Gallery => {}
+                }
+                self.env.change_defaults(|d| {
+                    (d.group_folders, d.group_downloads) = (settings.group_folders, settings.group_downloads);
+                });
+                self.settings.save();
+            }
         }
     }
 

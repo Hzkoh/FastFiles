@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::app::{Env, Msg};
-use crate::folder::{self, Folder, Group, ItemId, LoadStats, Loaded, SortBy, View, ViewParams};
+use crate::folder::{self, Folder, Group, GroupBy, ItemId, LoadStats, Loaded, SortBy, View, ViewParams};
 use crate::pages::Page;
 use crate::{gallery, winfs};
 
@@ -21,6 +21,31 @@ pub enum Login {
     Needed,
     /// The Windows login window is open.
     Waiting,
+}
+
+/// Kinds of folders that are shown in their own way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Folder,
+    Downloads,
+    Gallery,
+}
+
+/// Sorting and groups, remembered for each `Place`.
+#[derive(Clone, Copy)]
+struct Look {
+    sort: SortBy,
+    descending: bool,
+    group: GroupBy,
+}
+
+/// How new tabs show things. Shared, so that a choice also counts for later tabs.
+#[derive(Clone, Debug)]
+pub struct Defaults {
+    /// As a path key.
+    pub downloads: Option<String>,
+    pub group_downloads: GroupBy,
+    pub group_folders: GroupBy,
 }
 
 /// A name that is being changed in the list.
@@ -83,9 +108,12 @@ pub struct Tab {
     latest_view: Arc<AtomicU64>,
 
     pub grid: bool,
-    /// How the other kind of folder is shown: the Gallery, or all the normal ones.
-    other_look: (SortBy, bool, bool),
-    in_gallery: bool,
+    /// The kind of folder that is open.
+    pub place: Place,
+    /// Of the places in the order of `Place`. That of `place` is in `params`.
+    looks: [Look; 3],
+    /// Grid or list in the other kind: the Gallery, or everything else.
+    other_grid: bool,
     /// Items per row in the last drawn frame, for the arrow keys.
     pub columns: usize,
     /// Rows that fit on screen in the last drawn frame, for Page Up/Down.
@@ -101,6 +129,13 @@ fn drop_later<T: Send + 'static>(value: T) {
 
 impl Tab {
     pub fn new(id: u64, path: PathBuf, env: &Env) -> Self {
+        let defaults = env.defaults();
+        let newest = Look { sort: SortBy::Modified, descending: true, group: GroupBy::Month };
+        let looks = [
+            Look { sort: SortBy::Name, descending: false, group: defaults.group_folders },
+            Look { group: defaults.group_downloads, ..newest },
+            newest,
+        ];
         let mut tab = Self {
             id,
             path: path.clone(),
@@ -136,25 +171,41 @@ impl Tab {
             shown_view: 0,
             latest_view: Arc::default(),
             grid: false,
-            other_look: (SortBy::Modified, true, true),
-            in_gallery: false,
+            place: Place::Folder,
+            looks,
+            other_grid: true,
             columns: 1,
             page: 1,
             force_scroll: None,
         };
-        tab.choose_look();
+        tab.params.group = looks[0].group;
+        tab.choose_look(env);
         tab.start_load(env);
         tab
     }
 
-    /// The Gallery starts as a grid with the newest first. Both looks are remembered.
-    fn choose_look(&mut self) {
-        let gallery = Page::of(&self.path) == Some(Page::Gallery);
-        if gallery != self.in_gallery {
-            self.in_gallery = gallery;
-            let now = (self.params.sort, self.params.descending, self.grid);
-            (self.params.sort, self.params.descending, self.grid) = std::mem::replace(&mut self.other_look, now);
+    /// The Gallery and Downloads start with the newest on top. What is changed there
+    /// or in the other folders is remembered for each.
+    fn choose_look(&mut self, env: &Env) {
+        let place = if Page::of(&self.path) == Some(Page::Gallery) {
+            Place::Gallery
+        } else if env.defaults().downloads == Some(winfs::path_key(&self.path)) {
+            Place::Downloads
+        } else {
+            Place::Folder
+        };
+        if place == self.place {
+            return;
         }
+        let params = &mut self.params;
+        self.looks[self.place as usize] =
+            Look { sort: params.sort, descending: params.descending, group: params.group };
+        let look = self.looks[place as usize];
+        (params.sort, params.descending, params.group) = (look.sort, look.descending, look.group);
+        if (place == Place::Gallery) != (self.place == Place::Gallery) {
+            std::mem::swap(&mut self.grid, &mut self.other_grid);
+        }
+        self.place = place;
     }
 
     pub fn is_selected(&self, id: ItemId) -> bool {
@@ -244,11 +295,32 @@ impl Tab {
     /// Selects items by name, now or once they show up.
     pub fn select_later(&mut self, names: impl IntoIterator<Item = String>) {
         self.select = names.into_iter().collect();
+        // They could be in a closed group.
+        self.params.closed.clear();
     }
 
     fn show_view(&mut self, view: View) {
         self.order = view.order;
         self.groups = view.groups;
+    }
+
+    /// Items that match, also those in closed groups.
+    pub fn count(&self) -> usize {
+        if self.groups.is_empty() { self.order.len() } else { self.groups.iter().map(|g| g.count).sum() }
+    }
+
+    /// Opens or closes one group.
+    pub fn toggle_group(&mut self, key: u32, env: &Env) {
+        if !self.params.closed.remove(&key) {
+            self.params.closed.insert(key);
+        }
+        self.update_view(env);
+    }
+
+    pub fn group_by(&mut self, group: GroupBy, env: &Env) {
+        self.params.group = group;
+        self.params.closed.clear();
+        self.update_view(env);
     }
 
     /// What the filter hides is no longer selected, so no command can hit it.
@@ -317,7 +389,8 @@ impl Tab {
             .map(|pair| folder_label(&pair[1]))
             .collect();
         self.path = target;
-        self.choose_look();
+        self.choose_look(env);
+        self.params.closed.clear();
         self.login_asked = false;
         self.device = None;
         self.params.filter.clear();
@@ -497,9 +570,10 @@ impl Tab {
     pub fn move_line(&mut self, down: bool, extend: bool) {
         let Some(now) = self.cursor_row() else { return self.move_by(0, extend) };
         let columns = self.columns.max(1);
-        let group = self.groups.partition_point(|g| g.start <= now);
-        let start = if group == 0 { 0 } else { self.groups[group - 1].start };
-        let end = self.groups.get(group).map_or(self.order.len(), |g| g.start);
+        let starts: Vec<usize> = self.groups.iter().filter(|g| g.open).map(|g| g.start).collect();
+        let group = starts.partition_point(|&start| start <= now);
+        let start = if group == 0 { 0 } else { starts[group - 1] };
+        let end = starts.get(group).copied().unwrap_or(self.order.len());
         let column = (now - start) % columns;
         let next = if down {
             let last_line = (end - 1 - start) / columns;
@@ -508,7 +582,7 @@ impl Tab {
             } else if (now - start) / columns < last_line {
                 end - 1
             } else {
-                let next_end = self.groups.get(group + 1).map_or(self.order.len(), |g| g.start);
+                let next_end = starts.get(group + 1).copied().unwrap_or(self.order.len());
                 if end == self.order.len() { now } else { (end + column).min(next_end - 1) }
             }
         } else if now - start >= columns {
@@ -516,7 +590,7 @@ impl Tab {
         } else if group < 2 {
             now
         } else {
-            let above = self.groups[group - 2].start;
+            let above = starts[group - 2];
             let line = (start - 1 - above) / columns;
             (above + line * columns + column).min(start - 1)
         };

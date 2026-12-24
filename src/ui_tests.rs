@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::app::{Action, FastFiles, Msg, Options};
+use crate::folder::GroupBy;
 use crate::icons::Icon;
 use crate::menu::Command;
 use crate::network::{Group, test_device};
@@ -980,4 +981,110 @@ fn filter_by_kind() {
     assert_eq!(ui.rows(), ["alpha", "beta"]);
     ui.click("Everything", 1);
     assert_eq!(ui.rows().len(), 6);
+}
+
+impl Ui {
+    fn groups(&mut self) -> Vec<(String, usize)> {
+        self.app.tab().groups.iter().map(|g| (g.title.clone(), g.count)).collect()
+    }
+}
+
+/// Files and folders with these ages in days.
+fn set_ages(dir: &Path, ages: &[(&str, u64)]) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000; // Needed for folders.
+    for (name, days) in ages {
+        let mut options = std::fs::File::options();
+        let file = options.access_mode(WRITE_ATTRIBUTES).custom_flags(BACKUP_SEMANTICS).open(dir.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 86_400)).unwrap();
+    }
+}
+
+#[test]
+fn groups_by_date() {
+    let dir = TempDir::new("dates");
+    set_ages(&dir.0, &[("alpha", 1000), ("beta", 0), ("red.txt", 1), ("blue.txt", 1), ("readme.txt", 1000)]);
+    let mut ui = Ui::new(&dir.0);
+    assert!(ui.groups().is_empty());
+
+    // Turn it on in the Sort menu.
+    ui.click("Sort", 1);
+    ui.click("Date modified", 1);
+    ui.key(Modifiers::NONE, Key::Escape);
+    let expected = [("Today", 2), ("Yesterday", 2), ("A long time ago", 2)].map(|(t, n)| (t.to_owned(), n));
+    assert_eq!(ui.groups(), expected);
+    let all = ["beta", "frame_0001-0005.png", "blue.txt", "red.txt", "alpha", "readme.txt"];
+    assert_eq!(ui.rows(), all);
+
+    for grid in [false, true] {
+        ui.click(if grid { "Grid" } else { "List" }, 1);
+        assert_eq!(ui.app.tab().grid, grid);
+        assert!(ui.shows("Today") && ui.shows("Yesterday") && ui.shows("A long time ago"));
+
+        // A click on the heading closes the group. Nothing inside stays selected.
+        ui.click("red.txt", 1);
+        ui.click("Yesterday", 1);
+        assert_eq!(ui.rows(), ["beta", "frame_0001-0005.png", "alpha", "readme.txt"]);
+        assert!(ui.shows("Yesterday") && !ui.shows("red.txt"));
+        assert!(ui.all_selected().is_empty());
+        assert!(ui.shows("6 items"));
+        // The arrow keys jump over it.
+        ui.click("frame_0001-0005.png", 1);
+        ui.key(Modifiers::NONE, Key::ArrowDown);
+        ui.key(Modifiers::NONE, Key::ArrowUp);
+        assert!(ui.rows()[..2].contains(&ui.selected().unwrap()));
+        ui.click("Yesterday", 1);
+        assert_eq!(ui.rows(), all);
+    }
+
+    // With every group closed the headings are still there.
+    for title in ["Today", "Yesterday", "A long time ago"] {
+        ui.click(title, 1);
+    }
+    assert!(ui.rows().is_empty());
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.key(Modifiers::CTRL, Key::A);
+    assert!(ui.all_selected().is_empty());
+    ui.click("A long time ago", 1);
+    assert_eq!(ui.rows(), ["alpha", "readme.txt"]);
+
+    // Other folders and later runs have groups as well.
+    ui.time += 1.0; // Or it would count as a triple click.
+    ui.click("alpha", 2);
+    assert_eq!(ui.path(), dir.0.join("alpha"));
+    assert_eq!(ui.groups().len(), 1);
+    drop(ui);
+    let mut ui = Ui::new(&dir.0);
+    assert_eq!(ui.groups(), expected);
+    // Oldest first turns the groups around.
+    ui.click("Modified", 1);
+    assert_eq!(ui.groups()[0].0, "A long time ago");
+    ui.click("Modified", 1);
+    assert_eq!(ui.groups()[0].0, "Today");
+}
+
+#[test]
+fn downloads_start_grouped() {
+    let dir = TempDir::new("downloads");
+    set_ages(&dir.0, &[("red.txt", 1)]);
+    let mut ui = Ui::new(&dir.0);
+    ui.app.set_downloads(&dir.0.join("alpha"));
+    set_ages(&dir.0.join("alpha"), &[("inner", 1000)]);
+    ui.click("alpha", 2);
+    assert_eq!(ui.rows(), ["deep.txt", "inner"]);
+    assert_eq!(ui.groups().len(), 2);
+    ui.click("Sort", 1);
+    ui.click("No groups", 1);
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.groups().is_empty());
+    // Closing finishes saving.
+    drop(ui);
+    let data = Store::open(Some(settings_file(&dir.0))).data.clone();
+    assert_eq!((data.group_downloads, data.group_folders), (GroupBy::None, GroupBy::None));
+
+    // Folders elsewhere stay as they were.
+    let mut ui = Ui::new(&dir.0);
+    assert_eq!(ui.rows()[..2], ["alpha", "beta"]);
+    assert!(ui.groups().is_empty());
 }

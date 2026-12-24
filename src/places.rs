@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_CameraRoll, FOLDERID_PicturesLibrary, FOLDERID_Screenshots, FOLDERID_VideosLibrary, IShellItemArray, IShellLibrary, LFF_FORCEFILESYSTEM, ShellLibrary, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
     FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_SavedGames, FOLDERID_Videos,
-    IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, SHGetNameFromIDList, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellLink,
 };
@@ -118,6 +118,13 @@ pub(crate) fn take(text: PWSTR) -> OsString {
         CoTaskMemFree(Some(text.0.cast()));
         copy
     }
+}
+
+/// The Downloads folder, without checking whether it is there, which could take
+/// long if it was moved to a NAS.
+pub fn downloads() -> Option<PathBuf> {
+    // SAFETY: as in `known`.
+    unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, None) }.ok().map(|p| take(p).into())
 }
 
 fn known(id: &GUID) -> Option<PathBuf> {

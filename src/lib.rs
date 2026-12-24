@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod clipboard;
+mod dates;
 pub mod devices;
 pub mod fileops;
 pub mod folder;

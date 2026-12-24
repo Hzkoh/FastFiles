@@ -48,6 +48,13 @@ the normal Windows login window opens. FastFiles never sees the password.
 
 View > Yellow folders switches the folder color. The icons are in `assets/icons`.
 
+## Groups
+
+Sort > Group by puts headings between the items: Today, Yesterday, Earlier this week and
+so on, or one per month. Click a heading to close or open it. Downloads starts grouped
+with the newest first, like in Windows; other folders share one setting. The first day
+of the week comes from the Windows region settings.
+
 ## Image sequences
 
 Three or more numbered images become one item, for example `frame_0001-0291.png`.

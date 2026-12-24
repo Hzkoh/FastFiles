@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
+use crate::dates::{self, Dates};
 use crate::icons::{self, Icon};
 use crate::sequence::{self, Found};
 use crate::winfs::{self, ATTR_CLOUD_ONLY, ATTR_DIRECTORY, ATTR_HIDDEN, RawEntry};
@@ -247,6 +249,27 @@ impl SortBy {
     }
 }
 
+/// Headings between the items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum GroupBy {
+    None,
+    /// "Today", "Yesterday", "Last week"…
+    Date,
+    Month,
+}
+
+impl GroupBy {
+    pub const ALL: [Self; 3] = [Self::None, Self::Date, Self::Month];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No groups",
+            Self::Date => "Date modified",
+            Self::Month => "Month",
+        }
+    }
+}
+
 /// For the filter menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileKind {
@@ -300,6 +323,9 @@ impl FileKind {
 pub struct ViewParams {
     pub sort: SortBy,
     pub descending: bool,
+    pub group: GroupBy,
+    /// Groups that show only their heading.
+    pub closed: BTreeSet<u32>,
     pub filter: String,
     pub kind: Option<FileKind>,
     pub group_sequences: bool,
@@ -311,6 +337,8 @@ impl Default for ViewParams {
         Self {
             sort: SortBy::Name,
             descending: false,
+            group: GroupBy::None,
+            closed: BTreeSet::new(),
             filter: String::new(),
             kind: None,
             group_sequences: true,
@@ -373,8 +401,13 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 /// Rows that belong together, up to the start of the next group.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Group {
+    /// A higher number is newer.
+    pub key: u32,
     pub title: String,
     pub start: usize,
+    /// How many items it has, also while it is closed and shows none.
+    pub count: usize,
+    pub open: bool,
 }
 
 /// What is shown of a folder.
@@ -385,17 +418,48 @@ pub struct View {
     pub groups: Vec<Group>,
 }
 
-fn by_month(folder: &Folder, order: &[ItemId]) -> Vec<Group> {
-    let mut groups = Vec::new();
-    let mut last = None;
-    for (start, &id) in order.iter().enumerate() {
-        let month = winfs::month_of(folder.entry(id).modified);
-        if last != Some(month) {
-            last = Some(month);
-            groups.push(Group { title: winfs::month_title(month), start });
+/// The group of every item, by its number. Empty without groups.
+fn group_keys(folder: &Folder, group: GroupBy) -> Vec<u32> {
+    let keys = |key: &(dyn Fn(u64) -> u32 + Sync)| {
+        folder.all_ids().into_par_iter().with_min_len(1024).map(|id| key(folder.entry(id).modified)).collect()
+    };
+    match group {
+        GroupBy::None => Vec::new(),
+        GroupBy::Date => {
+            let dates = Dates::now();
+            keys(&|time| dates.group(time))
+        }
+        GroupBy::Month => keys(&|time| {
+            let (year, month) = winfs::month_of(time);
+            u32::from(year) * 12 + u32::from(month)
+        }),
+    }
+}
+
+fn group_title(group: GroupBy, key: u32) -> String {
+    match (group, key) {
+        (GroupBy::Month, 0) => winfs::month_title((0, 0)),
+        (GroupBy::Month, _) => winfs::month_title((((key - 1) / 12) as u16, ((key - 1) % 12 + 1) as u16)),
+        _ => dates::title(key).into(),
+    }
+}
+
+/// Cuts the sorted items into groups and leaves out what is in closed ones.
+fn make_groups(ids: Vec<ItemId>, keys: &[u32], params: &ViewParams) -> View {
+    if keys.is_empty() {
+        return View { order: ids, groups: Vec::new() };
+    }
+    let (mut order, mut groups) = (Vec::with_capacity(ids.len()), Vec::new());
+    for items in ids.chunk_by(|&a, &b| keys[a as usize] == keys[b as usize]) {
+        let key = keys[items[0] as usize];
+        let open = !params.closed.contains(&key);
+        let title = group_title(params.group, key);
+        groups.push(Group { key, title, start: order.len(), count: items.len(), open });
+        if open {
+            order.extend_from_slice(items);
         }
     }
-    groups
+    View { order, groups }
 }
 
 /// Filters and sorts. Runs in the background; uses all cores for big folders.
@@ -428,7 +492,15 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
     let mut ids: Vec<ItemId> =
         folder.all_ids().into_par_iter().with_min_len(1024).filter(visible).collect();
 
+    let keys = group_keys(folder, params.group);
+    // The newest group is on top, unless the oldest files are wanted first.
+    let oldest_first = params.sort == SortBy::Modified && !params.descending;
     ids.par_sort_unstable_by(|&a, &b| {
+        let by_group = match keys.is_empty() {
+            true => Ordering::Equal,
+            false if oldest_first => keys[a as usize].cmp(&keys[b as usize]),
+            false => keys[b as usize].cmp(&keys[a as usize]),
+        };
         let (a, b) = (folder.entry(a), folder.entry(b));
         let by_name = || a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name));
         let by_column = match params.sort {
@@ -438,15 +510,13 @@ pub fn compute_view(folder: &Folder, params: &ViewParams) -> View {
             SortBy::Modified => a.modified.cmp(&b.modified),
         };
         let by_column = if params.descending { by_column.reverse() } else { by_column };
-        // Folders stay on top in every order.
-        b.is_dir().cmp(&a.is_dir()).then(by_column).then_with(|| match params.sort {
+        // Folders stay on top in every order, or on top of their group.
+        by_group.then(b.is_dir().cmp(&a.is_dir())).then(by_column).then_with(|| match params.sort {
             SortBy::Name => Ordering::Equal,
             _ => by_name(),
         })
     });
-    let monthly = !folder.dirs.is_empty() && params.sort == SortBy::Modified;
-    let groups = if monthly { by_month(folder, &ids) } else { Vec::new() };
-    View { order: ids, groups }
+    make_groups(ids, &keys, params)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

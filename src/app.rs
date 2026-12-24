@@ -3,6 +3,7 @@
 use std::io;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -19,7 +20,7 @@ use crate::places::{self, Kind, Place, Probe, Status};
 use crate::settings::Store;
 use crate::shell::{self, Chosen, Progress, Shared, Sharing};
 use crate::sidebar::{self, Sidebar, Source};
-use crate::tab::{self, Login, Tab, folder_label};
+use crate::tab::{self, Defaults, Login, Tab, folder_label};
 use crate::thumbs::Thumbs;
 use crate::views::{self, Around, format_count};
 use crate::window::{self, Shortcut};
@@ -62,6 +63,7 @@ pub enum Msg {
 pub struct Env {
     ctx: egui::Context,
     tx: Sender<Msg>,
+    defaults: Arc<Mutex<Defaults>>,
 }
 
 impl Env {
@@ -69,6 +71,14 @@ impl Env {
         // Fails only while the app is closing.
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
+    }
+
+    pub fn defaults(&self) -> Defaults {
+        self.defaults.lock().unwrap().clone()
+    }
+
+    pub(crate) fn change_defaults(&self, change: impl FnOnce(&mut Defaults)) {
+        change(&mut self.defaults.lock().unwrap());
     }
 }
 
@@ -81,6 +91,7 @@ pub enum Action {
     CloseTab(usize),
     Open(ItemId),
     Sort(SortBy),
+    ToggleGroup(u32),
     Back,
     Forward,
     Up,
@@ -154,9 +165,14 @@ impl FastFiles {
     pub fn new(ctx: &egui::Context, options: Options) -> Self {
         theme::apply(ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
-        let env = Env { ctx: ctx.clone(), tx };
-        let mut sidebar = Sidebar::new(options.live_places);
         let settings = Store::open(options.settings_file);
+        let defaults = Defaults {
+            downloads: options.live_places.then(places::downloads).flatten().map(|p| winfs::path_key(&p)),
+            group_downloads: settings.data.group_downloads,
+            group_folders: settings.data.group_folders,
+        };
+        let env = Env { ctx: ctx.clone(), tx, defaults: Arc::new(Mutex::new(defaults)) };
+        let mut sidebar = Sidebar::new(options.live_places);
         sidebar.load(&settings.data, &env);
         if options.live_places {
             let env = env.clone();
@@ -200,6 +216,11 @@ impl FastFiles {
         app.sidebar.rebuild(&app.settings.data);
         app.reveal();
         app
+    }
+
+    #[cfg(test)]
+    pub fn set_downloads(&self, path: &Path) {
+        self.env.change_defaults(|d| d.downloads = Some(winfs::path_key(path)));
     }
 
     /// For `window::attach`.
@@ -629,6 +650,7 @@ impl FastFiles {
                 params.sort = sort;
                 self.tab().update_view(&env);
             }
+            Action::ToggleGroup(key) => self.tab().toggle_group(key, &env),
             Action::Back => self.tab().back(&env),
             Action::Forward => self.tab().forward(&env),
             Action::Up => self.tab().up(&env),
@@ -860,7 +882,7 @@ impl FastFiles {
             return;
         }
         let around = Around { pinned: &self.sidebar.pinned, cut: &self.cut.0, can };
-        if tab.order.is_empty() {
+        if tab.order.is_empty() && tab.groups.is_empty() {
             views::background(ui, tab, around, actions);
             if tab.loading {
                 // Most folders load faster than this, so nothing flickers.
@@ -905,7 +927,7 @@ impl FastFiles {
         let weak = |ui: &mut Ui, text: String| ui.label(RichText::new(text).color(theme::WEAK));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            let shown = tab.order.len();
+            let shown = tab.count();
             let page = Page::of_cards(&tab.path);
             let items = |n: usize| if n == 1 { "1 item".into() } else { format!("{} items", format_count(n)) };
             let text = match page {

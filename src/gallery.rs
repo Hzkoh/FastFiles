@@ -125,7 +125,7 @@ fn load_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::folder::SortBy;
+    use crate::folder::{GroupBy, SortBy};
 
     #[test]
     fn nested_folders_are_searched_once() {
@@ -151,7 +151,7 @@ mod tests {
         make("pics/.hidden.jpg", 19_800);
         make("pics/trip/new.jpg", 19_798);
 
-        let params = ViewParams { sort: SortBy::Modified, descending: true, ..Default::default() };
+        let params = ViewParams { sort: SortBy::Modified, descending: true, group: GroupBy::Month, ..Default::default() };
         let folders = vec![dir.join("pics"), dir.join("vids"), dir.join("missing")];
         let loaded = load_from(folders, &params, &Arc::default(), |_| ()).unwrap();
         let folder = &loaded.folder;

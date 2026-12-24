@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::folder::GroupBy;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -22,6 +24,9 @@ pub struct Settings {
     /// Whether the sidebar and the details pane are shown.
     pub sidebar: bool,
     pub details: bool,
+    /// Headings between the items: in Downloads, and in all other folders.
+    pub group_downloads: GroupBy,
+    pub group_folders: GroupBy,
 }
 
 impl Default for Settings {
@@ -35,6 +40,9 @@ impl Default for Settings {
             yellow_folders: false,
             sidebar: true,
             details: true,
+            // Like Windows.
+            group_downloads: GroupBy::Date,
+            group_folders: GroupBy::None,
         }
     }
 }
