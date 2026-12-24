@@ -3,6 +3,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod devices;
+pub mod fileops;
 pub mod folder;
 pub mod gallery;
 pub mod gui_bench;
@@ -12,6 +13,7 @@ pub mod pages;
 pub mod places;
 pub mod sequence;
 pub mod settings;
+pub mod shell;
 pub mod sidebar;
 pub mod tab;
 pub mod theme;

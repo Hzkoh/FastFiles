@@ -1084,6 +1084,8 @@ dependencies = [
  "serde_json",
  "wgpu",
  "windows",
+ "windows-collections",
+ "windows-core",
  "windows-registry",
  "windows-sys 0.101.0",
  "winresource",

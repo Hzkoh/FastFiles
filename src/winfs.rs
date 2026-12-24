@@ -233,24 +233,25 @@ pub enum DriveKind {
     Network,
 }
 
-/// Drive letters in use. Does not wait for the drives themselves.
+pub fn drive_kind(letter: char) -> DriveKind {
+    let root = wide(Path::new(&format!("{letter}:\\")));
+    // SAFETY: `root` is a valid null-terminated string.
+    match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        2 => DriveKind::Removable,
+        4 => DriveKind::Network,
+        5 => DriveKind::Optical,
+        _ => DriveKind::Local,
+    }
+}
+
+/// Drive letters in use, and what they stand for. Does not touch the drives.
 pub fn drive_letters() -> Vec<(char, DriveKind)> {
-    // SAFETY: no arguments.
+    // SAFETY: no parameters.
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8)
         .filter(|bit| mask & (1 << bit) != 0)
-        .map(|bit| {
-            let letter = (b'A' + bit) as char;
-            let root = wide(Path::new(&format!("{letter}:\\")));
-            // SAFETY: null-terminated string.
-            let kind = match unsafe { GetDriveTypeW(root.as_ptr()) } {
-                2 => DriveKind::Removable,
-                4 => DriveKind::Network,
-                5 => DriveKind::Optical,
-                _ => DriveKind::Local,
-            };
-            (letter, kind)
-        })
+        .map(|bit| (b'A' + bit) as char)
+        .map(|letter| (letter, drive_kind(letter)))
         .collect()
 }
 
