@@ -8,6 +8,7 @@ fn main() {
             .set_icon_with_id("assets/fastfiles_bolt.ico", "1")
             .set("ProductName", "FastFiles")
             .set("FileDescription", "FastFiles")
+            .set("LegalCopyright", "Copyright (c) 2026 Hzkoh, MIT License")
             .compile()
             .expect("could not embed the icon; is the Windows SDK installed?");
     }

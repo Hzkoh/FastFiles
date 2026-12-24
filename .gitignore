@@ -1,2 +1,20 @@
-/target
-/fastfiles.exe
+# Build output
+/target/
+/dist/
+*.exe
+*.pdb
+
+# Logs and caches
+*.log
+*.tmp
+.cache/
+__pycache__/
+
+# Test files and local settings
+/50k/
+/testdata/
+/demo/
+/settings.json
+/.claude/
+Thumbs.db
+desktop.ini

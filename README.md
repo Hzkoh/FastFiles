@@ -1,12 +1,47 @@
 # FastFiles
 
-A fast file explorer for Windows, written in Rust with egui.
+A fast file explorer for Windows, written in Rust with [egui](https://github.com/emilk/egui).
 
-    cargo run --release                         open your home folder
-    cargo run --release -- C:\Renders D:\       one tab per folder
+> **Beta.** FastFiles is new and has only been used on one PC so far, with Windows 11.
+> It can move, rename and delete files, so keep a backup of anything important, and please
+> report problems under Issues.
 
-If linking fails with LNK1104, the project path is too long. Move the project
-to a shorter one, such as `C:\dev\fastfiles`.
+![Grid view with previews, a Blender file and an image sequence](screenshots/grid.png)
+
+## Features
+
+- Tabs, folder tree, clickable address bar, back and forward
+- List and grid view. Folders and thumbnails load in the background.
+- Real app icons, thumbnails for images and videos, and the preview saved in `.blend` files
+- **Image sequences:** `frame_0001-0291.png` is shown as one item, with a list of missing frames
+- Filter while typing, sorting, and groups by date or month
+- Copy, move, rename and delete through Windows itself, with the Recycle Bin and undo (Ctrl+Z)
+- A sidebar with your pinned folders, cloud folders, drives, network and WSL
+- A Gallery with all your photos and videos by month
+- Dark theme
+
+| List with date groups | Right-click menu | This PC |
+| --- | --- | --- |
+| ![List view grouped by date](screenshots/list.png) | ![Right-click menu](screenshots/right-click-menu.png) | ![This PC with its drives](screenshots/this-pc.png) |
+
+The files, drives and places in these pictures are made up.
+
+## Install
+
+You need 64-bit Windows 10 or 11. It has only been tested on Windows 11.
+
+Download one of these from the [Releases](https://github.com/Hzkoh/FastFiles/releases) page:
+
+- **`…-setup.exe`** installs FastFiles for your user, without administrator rights.
+- **`…-portable.zip`** needs no installation. Unpack it and start `fastfiles.exe`.
+
+The files are not signed, so Windows may warn you about an unknown publisher. You can compare
+the file with `SHA256SUMS.txt` in PowerShell:
+
+    Get-FileHash .\FastFiles-1.0.0-beta-windows-x64-setup.exe
+
+Both versions keep their settings in `%APPDATA%\FastFiles\settings.json`. Uninstalling does
+not remove that file.
 
 ## Keys
 
@@ -25,54 +60,69 @@ to a shorter one, such as `C:\dev\fastfiles`.
 | Delete / Shift+Delete | Recycle Bin / delete permanently, after a question |
 | Alt+Enter | Properties |
 
-## File actions
+## Good to know
 
-Copy, move, rename and delete go through the Windows `IFileOperation` API. Windows asks
-before a file is overwritten and shows its own progress window. Where there is no Recycle
-Bin, such as on a NAS or in Linux, FastFiles asks first and says that it is permanent.
-"Show more options" loads the classic Windows menu, in the background.
+- Where there is no Recycle Bin, such as on a NAS or in WSL, FastFiles asks first and says
+  that deleting is permanent.
+- Pinning a folder in FastFiles does not change your Windows pins.
+- The network is only searched, and WSL only started, when you click it.
+- If a network folder needs a login, the normal Windows login window opens. FastFiles never
+  sees the password.
+- Three or more numbered images become a sequence. The "Sequences" button turns this off.
+- View > FastFiles icons switches from app icons to the built-in ones.
 
-Gallery shows the photos and videos of your Pictures and Videos folders by month, using
-the date a file was last changed.
+## Known problems
 
-## Sidebar
+- "Home" only opens your user folder. It has no page of its own yet.
+- Search covers the current folder, not its subfolders.
+- Files cannot be dragged and dropped yet.
+- Window size, open tabs, view and sorting are not remembered.
+- Searching the network can take about 30 seconds, and a NAS can appear twice.
+- PSD, DPX and camera RAW files have no built-in preview.
+- The Gallery sorts by the date a file was last changed, not the date it was taken.
+- Not tested yet: a real USB stick, deleting on a real NAS or in WSL, cancelling a big copy,
+  and Windows 10.
 
-Home, Gallery and cloud folders, Quick access, This PC, Network and Linux, all read
-from Windows. Click a section title to close it. Right-click a folder to pin or unpin it.
-Pins are saved in `%APPDATA%\FastFiles\settings.json` and never change the Windows pins.
-Network is only searched, and Linux only started, when you click it.
+## Speed
 
-"This PC" and "Network" open pages of their own; the arrow in front only expands them.
-The Network page shows what Windows network discovery finds. If a share needs a login,
-the normal Windows login window opens. FastFiles never sees the password.
+Measured with version 1.0.0-beta in the real window, on a Ryzen 7 7700X with a Radeon
+RX 9070 XT, Windows 11 and a 240 Hz screen:
 
-Files show the icons of Windows and its programs. View > FastFiles icons switches to the
-built-in ones, which are also used for folders, drives, .zip, .rar and .7z, and when
-Windows has only a blank page. .blend files show the picture saved inside, and in the
-grid folders show a photo that is directly inside.
+| Folder with 50,000 files | Typical | Worst |
+| --- | --- | --- |
+| Click to files on screen (15 times) | 29 ms | 29 ms |
+| Time between frames while loading | 4.1 ms | 6.0 ms |
+| Time between frames, scrolling the grid with thumbnails | 4.2 ms | 7.5 ms |
+| Filter keystroke to result | 8.2 ms | 8.6 ms |
 
-View > Yellow folders switches the folder color. The icons are in `assets/icons`.
+Memory: 119 MB with an empty window, 205 MB at the highest point of this test.
 
-## Groups
+Windows already had the folder in memory, so the first time after a restart is slower. How
+much slower was not measured. To repeat the test:
 
-Sort > Group by puts headings between the items: Today, Yesterday, Earlier this week and
-so on, or one per month. Click a heading to close or open it. Downloads starts grouped
-with the newest first, like in Windows; other folders share one setting. The first day
-of the week comes from the Windows region settings.
+    cargo run --release --bin bench -- gen C:\Temp\50k
+    cargo run --release -- --bench C:\Temp\50k
 
-## Image sequences
+## Build
 
-Three or more numbered images become one item, for example `frame_0001-0291.png`.
-Select it to see and copy the missing frames. The "Sequences" button turns this off.
-Numbers longer than 7 digits count as dates or ids, not as frames.
+You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with "Desktop development
+with C++".
 
-## Benchmark
+    git clone https://github.com/Hzkoh/FastFiles
+    cd FastFiles
+    cargo run --release
+    cargo test
 
-    cargo run --release --bin bench -- gen C:\Temp\50k     create 50,000 test files
-    cargo run --release --bin bench -- load C:\Temp\50k    loading only
-    cargo run --release -- --bench C:\Temp\50k             in the real window
-    cargo run --release --bin bench -- places network      what the sidebar finds in Windows
+If linking fails with LNK1104, the project path is too long. Use a shorter one, such as
+`C:\dev\FastFiles`.
 
-## Drawing
+`scripts\release.ps1` makes the zip, the installer and the checksums. It needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php). After changing dependencies, run
+`python scripts\licenses.py` first.
 
-The window is drawn with OpenGL. `fastfiles.exe --dx12` uses DirectX 12 instead, to compare.
+FastFiles draws with OpenGL. `fastfiles.exe --dx12` uses DirectX 12 instead.
+
+## License
+
+[MIT](LICENSE). The licenses of the Rust crates inside the exe are in
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
