@@ -11,6 +11,7 @@ use eframe::egui::{
     self, Align, Event, Frame, Id, Key, Layout, Margin, Modifiers, Panel, PointerButton, RichText, Ui, vec2,
 };
 
+use crate::drag::{self, Dropped};
 use crate::fileops::{self, Job, NewKind, NoBin, Outcome, Undo};
 use crate::folder::{ItemId, Loaded, SortBy, View};
 use crate::menu::{Ability, Command};
@@ -51,6 +52,8 @@ pub enum Msg {
     Finished { result: Result<Outcome, String>, rename: bool },
     /// Something outside may have changed this folder.
     Changed(PathBuf),
+    /// Files were dragged into this window, or inside it.
+    Dropped(Dropped),
     /// "Rename" was chosen in the Windows menu.
     StartRename,
     Share(Shared),
@@ -104,6 +107,8 @@ pub enum Action {
     Favorite(PathBuf, bool),
     /// Open the folder that holds this file.
     Locate(PathBuf),
+    /// Drag the selected files with the mouse.
+    DragOut,
     SearchSubfolders,
     ClearSearch,
     SaveSettings,
@@ -323,6 +328,12 @@ impl FastFiles {
         move |shortcut| env.send(Msg::Shortcut(shortcut))
     }
 
+    /// Lets files be dragged into the window.
+    pub fn accept_drops(&self) {
+        let env = self.env.clone();
+        drag::accept(self.window, &self.env.ctx, move |dropped| env.send(Msg::Dropped(dropped)));
+    }
+
     pub(crate) fn tab(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
@@ -469,6 +480,10 @@ impl FastFiles {
                 }
                 Msg::Finished { result, rename } => self.finished(result, rename),
                 Msg::Changed(dir) => self.changed(&[dir], &[], false),
+                Msg::Dropped(Dropped { files, to, copy, done }) => {
+                    let job = if copy { Job::Copy { files, to } } else { Job::Move { files, to } };
+                    self.run_then(job, false, move || drop(done));
+                }
                 Msg::StartRename => self.act(Action::Do(Command::Rename)),
                 Msg::Share(files) => self.share(files),
                 Msg::Notice(text) => self.notice = Some((text, Instant::now())),
@@ -518,6 +533,10 @@ impl FastFiles {
 
     /// Starts a file operation in the background.
     fn run(&mut self, job: Job, rename: bool) {
+        self.run_then(job, rename, || ());
+    }
+
+    fn run_then(&mut self, job: Job, rename: bool, then: impl FnOnce() + Send + 'static) {
         self.jobs += 1;
         let env = self.env.clone();
         let running = fileops::Running::new();
@@ -526,6 +545,7 @@ impl FastFiles {
             // of the operation, and a slow drive could freeze it.
             let result = fileops::run(job, 0);
             drop(running);
+            then();
             env.send(Msg::Finished { result, rename });
         });
     }
@@ -789,6 +809,7 @@ impl FastFiles {
                     tab.refresh(&env);
                 }
             }
+            Action::DragOut => drag::start(&env.ctx, self.selected_files(), self.window),
             Action::Locate(file) => self.tab().locate(&file, &env),
             Action::SearchSubfolders => self.tab().search_subfolders(&env),
             Action::ClearSearch => {
@@ -838,6 +859,7 @@ impl FastFiles {
         let mut actions = Vec::new();
         self.keyboard(ui.ctx(), &mut actions);
         self.look_again(ui.ctx());
+        drag::begin_frame(ui.ctx(), self.confirm.is_none());
 
         let can = self.ability();
         let bar = |color| Frame::new().fill(color);
@@ -1083,6 +1105,11 @@ impl FastFiles {
         let weak = |ui: &mut Ui, text: String| ui.label(RichText::new(text).color(theme::WEAK));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
+            if let Some(target) = drag::target(ui.ctx()) {
+                let verb = if target.copy { "Copy" } else { "Move" };
+                ui.label(format!("{verb} to {}", folder_label(&target.to)));
+                return;
+            }
             let shown = tab.count();
             let page = Page::of_cards(&tab.path);
             let items = |n: usize| if n == 1 { "1 item".into() } else { format!("{} items", format_count(n)) };

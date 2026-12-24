@@ -62,6 +62,8 @@ fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
             // Empty, so eframe does not set its own logo. See `winfs::set_window_icon`.
             .with_icon(egui::IconData::default())
             .with_transparent(false)
+            // Not that of winit, see `drag`.
+            .with_drag_and_drop(false)
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 360.0]),
         renderer,
@@ -114,6 +116,7 @@ fn main() -> eframe::Result {
             };
             let files = FastFiles::new(&cc.egui_ctx, options);
             window::attach(window, files.shortcuts());
+            files.accept_drops();
             files.place_window();
             Ok(Box::new(App { files, bench }) as Box<dyn eframe::App>)
         };

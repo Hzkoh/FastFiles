@@ -278,6 +278,9 @@ unsafe extern "system" fn procedure(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if crate::drag::forward(message, wparam, lparam) {
+        return 0;
+    }
     // SAFETY: the arguments of this very message.
     if let Some(result) = unsafe { title_bar(window, message, wparam, lparam) } {
         return result;

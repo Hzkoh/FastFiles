@@ -20,7 +20,7 @@ use crate::tab::Tab;
 use crate::theme;
 use crate::thumbs::{self, IconOf, Key, Thumbs};
 use crate::winfs::{self, format_time, path_key};
-use crate::{app, fileops};
+use crate::{app, drag, fileops};
 
 const ROW: f32 = 26.0;
 const HEADER: f32 = 28.0;
@@ -130,7 +130,7 @@ fn item_input(
     around: Around,
     actions: &mut Vec<Action>,
 ) -> Response {
-    let response = ui.interact(rect, Id::unique(("item", tab.id, id)), Sense::click());
+    let response = ui.interact(rect, Id::unique(("item", tab.id, id)), Sense::click_and_drag());
     let entry = tab.folder.entry(id);
     let is_dir = entry.is_dir();
     response.widget_info(|| {
@@ -152,6 +152,19 @@ fn item_input(
     }
     if response.double_clicked() {
         actions.push(Action::Open(id));
+    }
+    let moved = |i: &egui::InputState| {
+        let (from, to) = (i.pointer.press_origin(), i.pointer.latest_pos());
+        from.zip(to).is_some_and(|(from, to)| from.distance(to) > 6.0)
+    };
+    if response.dragged_by(egui::PointerButton::Primary) && ui.input(moved) && !around.can.fixed && !drag::is_dragging(ui.ctx()) {
+        if !tab.is_selected(id) {
+            tab.select_only(id);
+        }
+        actions.push(Action::DragOut);
+    }
+    if is_dir {
+        drag::zone(&response, &tab.folder.open_path(id));
     }
     if response.middle_clicked() && is_dir {
         actions.push(Action::NewTab(tab.folder.open_path(id)));
@@ -306,6 +319,10 @@ pub fn background(ui: &Ui, tab: &mut Tab, around: Around, actions: &mut Vec<Acti
     if response.clicked() || response.secondary_clicked() {
         tab.select_nothing();
     }
+    if around.can.place {
+        drag::zone(&response, &tab.path);
+    }
+    drag::scroll_at_edges(ui);
     response.context_menu(|ui| menu::for_folder(ui, around.can, actions));
 }
 

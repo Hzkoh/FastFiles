@@ -5,6 +5,7 @@ mod blend;
 pub mod clipboard;
 mod dates;
 pub mod devices;
+pub mod drag;
 pub mod fileops;
 pub mod folder;
 pub mod gallery;

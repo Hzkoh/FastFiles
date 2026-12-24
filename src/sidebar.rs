@@ -18,7 +18,7 @@ use crate::places::{self, Kind, Place, Probe, Status};
 use crate::settings::Settings;
 use crate::winfs::path_key;
 use crate::menu;
-use crate::{folder, tab, theme, views, winfs};
+use crate::{drag, folder, tab, theme, views, winfs};
 
 /// After this long without an answer, a place counts as offline.
 pub const TIMEOUT: Duration = Duration::from_secs(8);
@@ -718,7 +718,7 @@ impl Sidebar {
 }
 
 /// `key` is `root` or something below it. Both come from `path_key`.
-fn is_inside(key: &str, root: &str) -> bool {
+pub fn is_inside(key: &str, root: &str) -> bool {
     key.strip_prefix(root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\') || root.ends_with('\\'))
 }
@@ -796,6 +796,7 @@ fn draw_item(ui: &egui::Ui, rect: Rect, row: &Row, state: ItemState, actions: &m
         egui::WidgetInfo::selected(egui::Role::Button, true, state.selected, &row.label)
     });
     theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), state.selected, response.hovered());
+    drag::zone(&response, &row.path);
 
     let y = rect.center().y;
     let x = rect.left() + 8.0 + row.depth as f32 * 14.0;

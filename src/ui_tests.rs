@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::app::{Action, FastFiles, Msg, Options};
+use crate::drag;
 use crate::folder::{GroupBy, SortBy};
 use crate::icons::Icon;
 use crate::menu::Command;
@@ -1251,6 +1252,72 @@ fn home_page() {
     assert!(ui.rows().is_empty() && !ui.app.tab().can_search());
     drop(ui);
     assert_eq!(Store::open(Some(settings_file(&dir.0))).data.favorites, [dir.0.join(r"alpha\deep.txt")]);
+}
+
+#[test]
+fn drag_and_drop() {
+    let dir = TempDir::new("drag");
+    let mut ui = Ui::new(&dir.0);
+    ui.app.settings.data.details = false;
+    ui.settle();
+    let at = |ui: &Ui, label: &str| ui.nodes.iter().find(|(l, _)| l == label).unwrap().1.center();
+    let mouse = |ui: &mut Ui, pos: Pos2, pressed: Option<bool>| {
+        ui.frame(vec![Event::PointerMoved(pos)]);
+        if let Some(pressed) = pressed {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            ui.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+    };
+
+    // A click with a shaky hand drags nothing.
+    let red = at(&ui, "red.txt");
+    mouse(&mut ui, red, Some(true));
+    mouse(&mut ui, red + vec2(2.0, 2.0), None);
+    assert_eq!(drag::dragged_files(&ui.ctx), None);
+    mouse(&mut ui, red + vec2(30.0, 5.0), None);
+    assert_eq!(drag::dragged_files(&ui.ctx), Some(vec![dir.0.join("red.txt")]));
+    assert_eq!(ui.selected().as_deref(), Some("red.txt"));
+
+    // Over a folder, with Ctrl, over a file, and over the title bar.
+    let files = [dir.0.join("red.txt")];
+    let alpha = at(&ui, "alpha");
+    let target = drag::pretend(&ui.ctx, &files, alpha, false).unwrap();
+    assert_eq!((target.to, target.copy), (dir.0.join("alpha"), false));
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.shows("Move to alpha"));
+    assert!(drag::pretend(&ui.ctx, &files, alpha, true).unwrap().copy);
+    assert_eq!(drag::pretend(&ui.ctx, &files, at(&ui, "blue.txt"), false), None);
+    assert_eq!(drag::pretend(&ui.ctx, &files, pos2(600.0, 20.0), false), None);
+    // From another folder, a file is as good as the empty space around it.
+    let other = [dir.0.join("alpha").join("deep.txt")];
+    assert_eq!(drag::pretend(&ui.ctx, &other, at(&ui, "blue.txt"), false).unwrap().to, dir.0);
+
+    let (done, finished) = crossbeam_channel::bounded(0);
+    let (files, to) = (files.to_vec(), dir.0.join("alpha"));
+    ui.send(vec![Msg::Dropped(drag::Dropped { files, to, copy: false, done })]);
+    ui.wait_for_jobs();
+    assert_eq!(finished.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected));
+    assert!(dir.0.join("alpha").join("red.txt").exists() && !ui.rows().contains(&"red.txt".into()));
+    ui.key(Modifiers::CTRL, Key::Z);
+    ui.wait_for_jobs();
+    assert!(ui.rows().contains(&"red.txt".into()));
+
+    // Held over another tab for a moment, that tab opens.
+    ui.app.act(Action::NewTab(dir.0.join("beta")));
+    ui.settle();
+    assert_eq!(ui.path(), dir.0.join("beta"));
+    let first = pos2(100.0, 25.0);
+    assert_eq!(drag::pretend(&ui.ctx, &other, first, false).unwrap().to, dir.0);
+    ui.wait_for(|app| app.active == 0);
+    ui.settle();
+    // Nothing takes files while a question is open.
+    ui.click("red.txt", 1);
+    ui.key(Modifiers::SHIFT, Key::Delete);
+    ui.app.act(Action::Do(Command::DeleteForever));
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    assert_eq!(drag::pretend(&ui.ctx, &other, alpha, false), None);
 }
 
 #[test]

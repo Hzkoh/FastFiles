@@ -16,7 +16,7 @@ use crate::network::{Device, Group, Network};
 use crate::places::Kind;
 use crate::sidebar::{Drive, Sidebar};
 use crate::views::{self, format_count};
-use crate::{menu, theme, winfs};
+use crate::{drag, menu, theme, winfs};
 
 /// A tab can show one of these instead of a folder. Their paths start with
 /// `::`, which no real folder can.
@@ -183,6 +183,7 @@ fn open_on_click(response: &Response, path: &Path, pinned: bool, actions: &mut V
     if response.middle_clicked() {
         actions.push(Action::NewTab(path.into()));
     }
+    drag::zone(response, path);
     response.context_menu(|ui| menu::for_place(ui, path, pinned, actions));
 }
 

@@ -149,11 +149,34 @@ fn drop_effect() -> u16 {
 
 /// The files as the shell offers them: CF_HDROP and its other file formats.
 /// No text, so nothing ever pastes the path.
-fn data_object(paths: &[PathBuf], cut: bool) -> Result<IDataObject, String> {
+pub fn files_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
     let items = shell_items(paths)?;
     // SAFETY: plain COM call on a live object.
-    let data: IDataObject =
-        unsafe { items.BindToHandler(None, &BHID_DataObject) }.map_err(|e| e.message())?;
+    unsafe { items.BindToHandler(None, &BHID_DataObject) }.map_err(|e| e.message())
+}
+
+/// The paths in a CF_HDROP. Does not touch the disk.
+pub fn dropped_files(data: &IDataObject) -> Vec<PathBuf> {
+    get_bytes(data, CF_HDROP.0).map(|bytes| parse_drop(&bytes)).unwrap_or_default()
+}
+
+/// A header (its size first, "wide" at byte 16), and then names that end with a
+/// zero each. An empty name ends the list.
+fn parse_drop(bytes: &[u8]) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let number = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (Some(start), Some(1..)) = (number(0), number(16)) else { return Vec::new() };
+    let text = bytes.get(start as usize..).unwrap_or_default();
+    let units: Vec<u16> = text.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    units
+        .split(|&unit| unit == 0)
+        .take_while(|name| !name.is_empty())
+        .map(|name| std::ffi::OsString::from_wide(name).into())
+        .collect()
+}
+
+fn data_object(paths: &[PathBuf], cut: bool) -> Result<IDataObject, String> {
+    let data = files_object(paths)?;
     let effect = if cut { DROP_MOVE } else { DROP_COPY | DROP_LINK };
     set_bytes(&data, drop_effect(), &effect.to_le_bytes()).map_err(|e| e.message())?;
     Ok(data)

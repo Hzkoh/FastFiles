@@ -16,7 +16,7 @@ use crate::icons::{self, Icon};
 use crate::menu::{self, Ability, Command};
 use crate::pages::Page;
 use crate::tab::folder_label;
-use crate::{theme, views, window, winfs};
+use crate::{drag, theme, views, window, winfs};
 
 pub const TITLE_BAR: f32 = 46.0;
 const BUTTON: f32 = 36.0;
@@ -275,6 +275,10 @@ impl FastFiles {
             }
             if response.middle_clicked() {
                 actions.push(Action::CloseTab(i));
+            }
+            drag::zone(&response, &path);
+            if drag::held_over(ui.ctx(), rect, id) && !active {
+                actions.push(Action::SelectTab(i));
             }
             if self.drag_tab.is_none() {
                 let tip = Page::of(&path).map_or_else(|| path.to_string_lossy().into_owned(), |p| p.title().into());
