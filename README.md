@@ -12,12 +12,17 @@ A fast file explorer for Windows, written in Rust with [egui](https://github.com
 
 - Tabs, folder tree, clickable address bar, back and forward
 - List and grid view. Folders and thumbnails load in the background.
-- Real app icons, thumbnails for images and videos, and the preview saved in `.blend` files
+- A Home page with your quick access folders, recent files and favorites
+- Real app icons, thumbnails for images and videos, and previews of `.blend`, Photoshop (PSD),
+  DPX and camera RAW files
 - **Image sequences:** `frame_0001-0291.png` is shown as one item, with a list of missing frames
 - Filter while typing, sorting, and groups by date or month
+- Search in all subfolders, with results while it runs and a Stop button
 - Copy, move, rename and delete through Windows itself, with the Recycle Bin and undo (Ctrl+Z)
+- Drag and drop between folders, tabs, windows and Windows Explorer
 - A sidebar with your pinned folders, cloud folders, drives, network and WSL
-- A Gallery with all your photos and videos by month
+- A Gallery with all your photos and videos by month, using the date they were taken
+- Opens the way you left it: window, tabs, view and sorting
 - Dark theme
 
 | List with date groups | Right-click menu | This PC |
@@ -40,14 +45,15 @@ the file with `SHA256SUMS.txt` in PowerShell:
 
     Get-FileHash .\FastFiles-1.0.0-beta-windows-x64-setup.exe
 
-Both versions keep their settings in `%APPDATA%\FastFiles\settings.json`. Uninstalling does
-not remove that file.
+Both versions keep their settings in the folder `%APPDATA%\FastFiles`: your settings, open
+tabs and favorites, and the dates of your photos. Uninstalling does not remove it.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | Any letter | Filter. Words can be in any order, `*.png` works, Esc clears |
+| Enter in the search box | Search in all subfolders |
 | Enter, double-click | Open the folder, or the file in its default program |
 | Alt+Left / Right / Up | Back / forward / parent folder (Backspace also goes back) |
 | Ctrl+L | Type a path |
@@ -73,15 +79,14 @@ not remove that file.
 
 ## Known problems
 
-- "Home" only opens your user folder. It has no page of its own yet.
-- Search covers the current folder, not its subfolders.
-- Files cannot be dragged and dropped yet.
-- Window size, open tabs, view and sorting are not remembered.
-- Searching the network can take about 30 seconds, and a NAS can appear twice.
-- PSD, DPX and camera RAW files have no built-in preview.
-- The Gallery sorts by the date a file was last changed, not the date it was taken.
-- Not tested yet: a real USB stick, deleting on a real NAS or in WSL, cancelling a big copy,
-  and Windows 10.
+- Searching the network can take about 30 seconds. Windows itself needs that long.
+- Photos that are only online, for example in OneDrive, are not downloaded to read their date.
+  The Gallery uses the date they were last changed instead. The same goes for photos that do
+  not say when they were taken.
+- Search looks at file names, not inside files.
+- Camera RAW previews were only tested with real files from Canon (CR3). Other cameras and DPX
+  were only tested with small files made for the test.
+- Not tested yet: a real USB stick, deleting on a real NAS, and Windows 10.
 
 ## Speed
 
@@ -90,12 +95,13 @@ RX 9070 XT, Windows 11 and a 240 Hz screen:
 
 | Folder with 50,000 files | Typical | Worst |
 | --- | --- | --- |
-| Click to files on screen (15 times) | 29 ms | 29 ms |
-| Time between frames while loading | 4.1 ms | 6.0 ms |
-| Time between frames, scrolling the grid with thumbnails | 4.2 ms | 7.5 ms |
-| Filter keystroke to result | 8.2 ms | 8.6 ms |
+| Click to files on screen (15 times) | 37 ms | 42 ms |
+| Time between frames while loading | 4.1 ms | 5.7 ms |
+| Time between frames, scrolling the grid with thumbnails | 4.2 ms | 10.5 ms |
+| Filter keystroke to result | 8.2 ms | 8.5 ms |
 
-Memory: 119 MB with an empty window, 205 MB at the highest point of this test.
+Opening the folder took between 29 and 38 ms on different runs, depending on what else the PC was
+doing. Memory: 119 MB with an empty window, 206 MB at the highest point of this test.
 
 Windows already had the folder in memory, so the first time after a restart is slower. How
 much slower was not measured. To repeat the test:
