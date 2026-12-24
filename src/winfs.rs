@@ -16,7 +16,7 @@ use windows_sys::Win32::NetworkManagement::NetManagement::NetApiBufferFree;
 use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows_sys::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+    FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetLongPathNameW,
     GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, NetShareEnum, SHARE_INFO_1, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -51,6 +51,28 @@ pub fn long_path(path: &Path) -> PathBuf {
     } else {
         PathBuf::from(format!(r"\\?\{text}"))
     }
+}
+
+/// The full path of an existing file that is given with short names like
+/// `FOLDER~1` or with the `\\?\` prefix. None if there is nothing to change.
+pub fn full_name(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    if !text.contains('~') && !text.starts_with(r"\\?\") {
+        return None;
+    }
+    let wide = wide(&long_path(path));
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: a zero-terminated string and a buffer of the given size.
+    let length = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    let full = match buffer.get(..length) {
+        Some(full) if length > 0 => String::from_utf16_lossy(full),
+        _ => text.into_owned(),
+    };
+    let full = match full.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => full.strip_prefix(r"\\?\").unwrap_or(&full).to_owned(),
+    };
+    Some(full.into())
 }
 
 /// Turns typed text into an absolute path. Does not touch the disk.

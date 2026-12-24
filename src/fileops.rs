@@ -136,6 +136,8 @@ struct Report {
     /// Stop instead of deleting something for good.
     must_recycle: Cell<bool>,
     refused: Cell<bool>,
+    /// The full paths of files that Windows calls by their short names.
+    full: RefCell<HashMap<PathBuf, PathBuf>>,
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -149,11 +151,23 @@ fn path_of(item: Ref<IShellItem>) -> Option<PathBuf> {
 }
 
 impl Sink_Impl {
+    /// Windows reports very long paths with short names like `FOLDER~1`. The full
+    /// name can only be asked for while the file is still there.
+    fn learn(&self, item: Ref<IShellItem>) {
+        if let Some(path) = path_of(item)
+            && let Some(full) = winfs::full_name(&path)
+        {
+            self.0.full.borrow_mut().insert(path, full);
+        }
+    }
+
     fn note(&self, result: HRESULT, old: Ref<IShellItem>, new: Ref<IShellItem>) {
         if result.is_ok()
             && let Some(old) = path_of(old)
         {
-            self.0.steps.borrow_mut().push(Step { old, new: path_of(new) });
+            let old = self.0.full.borrow_mut().remove(&old).unwrap_or(old);
+            let new = path_of(new).map(|new| winfs::full_name(&new).unwrap_or(new));
+            self.0.steps.borrow_mut().push(Step { old, new });
         }
     }
 }
@@ -167,21 +181,24 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn FinishOperations(&self, _: HRESULT) -> Done {
         Ok(())
     }
-    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+    fn PreRenameItem(&self, _: u32, item: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        self.learn(item);
         Ok(())
     }
     fn PostRenameItem(&self, _: u32, item: Ref<IShellItem>, _: &PCWSTR, result: HRESULT, new: Ref<IShellItem>) -> Done {
         self.note(result, item, new);
         Ok(())
     }
-    fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+    fn PreMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        self.learn(item);
         Ok(())
     }
     fn PostMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, result: HRESULT, new: Ref<IShellItem>) -> Done {
         self.note(result, item, new);
         Ok(())
     }
-    fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+    fn PreCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Done {
+        self.learn(item);
         Ok(())
     }
     fn PostCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, result: HRESULT, new: Ref<IShellItem>) -> Done {
@@ -189,7 +206,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     /// The last check before anything is deleted.
-    fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Done {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Done {
+        self.learn(item);
         if self.0.must_recycle.get() && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
             self.0.refused.set(true);
             return Err(E_ABORT.into());
@@ -458,6 +476,9 @@ fn rename(file: &Path, name: &str, window: isize) -> Result<Outcome, String> {
     })
 }
 
+/// IFileOperation cannot create folders with a longer path.
+const LONGEST_FOR_WINDOWS: usize = 248;
+
 fn create(dir: &Path, kind: NewKind, window: isize) -> Result<Outcome, String> {
     let (stem, ext, attributes) = match kind {
         NewKind::Folder => ("New folder", "", FILE_ATTRIBUTE_DIRECTORY),
@@ -467,12 +488,23 @@ fn create(dir: &Path, kind: NewKind, window: isize) -> Result<Outcome, String> {
         .map(|n| if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") })
         .find(|name| !exists(&dir.join(name)))
         .expect("endless");
-    let operation = Operation::new(window, FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;
-    // SAFETY: plain COM call; the strings outlive it.
-    unsafe { operation.com.NewItem(&item(dir)?, attributes.0, &HSTRING::from(name), PCWSTR::null(), None) }
-        .map_err(|e| e.message())?;
-    let (steps, _) = operation.perform()?;
-    let results: Vec<PathBuf> = steps.into_iter().filter_map(|s| s.new).collect();
+    let path = dir.join(&name);
+    let results: Vec<PathBuf> = if path.as_os_str().len() >= LONGEST_FOR_WINDOWS {
+        let path = winfs::long_path(&path);
+        match kind {
+            NewKind::Folder => std::fs::create_dir(path),
+            NewKind::Text => std::fs::File::create_new(path).map(drop),
+        }
+        .map_err(|e| e.to_string())?;
+        vec![dir.join(&name)]
+    } else {
+        let operation = Operation::new(window, FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;
+        // SAFETY: plain COM call; the strings outlive it.
+        unsafe { operation.com.NewItem(&item(dir)?, attributes.0, &HSTRING::from(name), PCWSTR::null(), None) }
+            .map_err(|e| e.message())?;
+        let (steps, _) = operation.perform()?;
+        steps.into_iter().filter_map(|s| s.new).collect()
+    };
     let Some(new) = results.first() else {
         return Ok(Outcome { text: "Nothing was created".into(), ..Default::default() });
     };
@@ -578,7 +610,7 @@ mod tests {
 
     impl Drop for Area {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(winfs::long_path(&self.0));
         }
     }
 
@@ -602,6 +634,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&done.results[0]).unwrap(), "1");
         area.undo(&done);
         assert_eq!(area.text("a/one.txt").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn very_long_paths() {
+        let area = Area::new("long");
+        let dir = (0..8).fold(area.at("a"), |dir, n| dir.join(format!("{n} a folder with quite a long name indeed")));
+        std::fs::create_dir_all(winfs::long_path(&dir)).unwrap();
+        let (file, renamed) = (dir.join("a long name of a file.txt"), dir.join("another long name.txt"));
+        assert!(file.as_os_str().len() > 350);
+        std::fs::write(winfs::long_path(&file), "x").unwrap();
+
+        let done = run(Job::Rename { file: file.clone(), name: "another long name.txt".into() }, 0).unwrap();
+        assert_eq!(done.results, std::slice::from_ref(&renamed));
+        area.undo(&done);
+        assert!(exists(&file) && !exists(&renamed));
+
+        let done = run(Job::Copy { files: vec![file.clone()], to: area.at("b") }, 0).unwrap();
+        assert_eq!((done.text.as_str(), done.results.len()), ("Copied 1 item", 1));
+        area.undo(&done);
+        assert!(exists(&file) && !area.at("b/a long name of a file.txt").exists());
+
+        let done = run(Job::Move { files: vec![file.clone()], to: area.at("b") }, 0).unwrap();
+        assert!(!exists(&file));
+        area.undo(&done);
+        assert!(exists(&file));
+
+        let done = run(Job::Delete { files: vec![file.clone()], forever: false }, 0).unwrap();
+        assert_eq!((done.text.as_str(), exists(&file)), ("Moved 1 item to the Recycle Bin", false));
+        area.undo(&done);
+        assert!(exists(&file));
+
+        for kind in [NewKind::Folder, NewKind::Text] {
+            let done = run(Job::New { dir: dir.clone(), kind }, 0).unwrap();
+            assert!(exists(&done.results[0]));
+            area.undo(&done);
+            assert!(!exists(&done.results[0]));
+        }
     }
 
     #[test]
