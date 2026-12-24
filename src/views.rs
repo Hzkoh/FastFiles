@@ -1,0 +1,474 @@
+//! Drawing of the list, the grid and the details pane.
+//!
+//! List and grid only touch the rows inside the viewport, so a frame costs the
+//! same for 50 files and for 50,000.
+
+use std::collections::HashSet;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Id, Rect, Response, ScrollArea, Sense, Stroke, Ui,
+    pos2, text::LayoutJob, text::TextWrapping, vec2,
+};
+
+use crate::app::Action;
+use crate::folder::{Entry, Folder, ItemId, SortBy};
+use crate::icons::{self, Icon};
+use crate::sidebar::pin_button;
+use crate::tab::Tab;
+use crate::theme;
+use crate::thumbs::{self, Thumbs};
+use crate::winfs::{self, format_time, path_key};
+
+const ROW: f32 = 26.0;
+const HEADER: f32 = 28.0;
+const GAP: f32 = 10.0;
+const PAD: f32 = 12.0;
+/// Height of a name in the grid.
+const NAME: f32 = 36.0;
+
+pub fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 999.5 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
+}
+
+fn type_label(folder: &Folder, id: ItemId) -> String {
+    let entry = folder.entry(id);
+    let ext = entry.ext().to_uppercase();
+    match (entry.is_dir(), folder.sequence(id).is_some(), ext.is_empty()) {
+        (true, ..) => "Folder".into(),
+        (_, true, _) => format!("{ext} sequence"),
+        (_, _, true) => "File".into(),
+        _ => format!("{ext} file"),
+    }
+}
+
+/// "287 frames" and, when some are absent, "4 missing".
+fn frame_labels(folder: &Folder, id: ItemId) -> Option<(String, Option<String>)> {
+    let found = &folder.sequence(id)?.found;
+    let missing = found.missing_count() as usize;
+    Some((
+        format!("{} frames", format_count(found.files.len())),
+        (missing > 0).then(|| format!("{} missing", format_count(missing))),
+    ))
+}
+
+pub fn text_right(ui: &Ui, right: f32, y: f32, text: &str, color: Color32) -> f32 {
+    let font = FontId::proportional(12.5);
+    ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, text, font, color).left()
+}
+
+/// Draws one line, cut off with "…" when it does not fit. Returns whether it was cut.
+pub fn text_elided(ui: &Ui, left: f32, y: f32, width: f32, text: &str, size: f32, color: Color32) -> bool {
+    let mut job =
+        LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let cut = galley.elided;
+    ui.painter().galley(pos2(left, y - galley.size().y / 2.0), galley, color);
+    cut
+}
+
+/// Mouse handling shared by list rows and grid tiles.
+fn item_input(
+    ui: &Ui,
+    rect: Rect,
+    tab: &mut Tab,
+    id: ItemId,
+    pinned: &HashSet<String>,
+    actions: &mut Vec<Action>,
+) -> Response {
+    let response = ui.interact(rect, Id::unique(("item", tab.id, id)), Sense::click());
+    let entry = tab.folder.entry(id);
+    let is_dir = entry.is_dir();
+    response.widget_info(|| {
+        let selected = tab.selected == Some(id);
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &entry.name)
+    });
+    if response.clicked() || response.secondary_clicked() {
+        tab.selected = Some(id);
+    }
+    if response.double_clicked() {
+        actions.push(Action::Open(id));
+    }
+    if response.middle_clicked() && is_dir {
+        actions.push(Action::NewTab(tab.folder.open_path(id)));
+    }
+    response.context_menu(|ui| {
+        if ui.button("Open").clicked() {
+            actions.push(Action::Open(id));
+            ui.close();
+        }
+        if is_dir && ui.button("Open in new tab").clicked() {
+            actions.push(Action::NewTab(tab.folder.open_path(id)));
+            ui.close();
+        }
+        if is_dir {
+            let path = tab.folder.open_path(id);
+            pin_button(ui, &path, pinned.contains(&path_key(&path)), actions);
+        }
+        if ui.button("Copy path").clicked() {
+            ui.ctx().copy_text(tab.folder.open_path(id).to_string_lossy().into_owned());
+            ui.close();
+        }
+        if let Some(sequence) = tab.folder.sequence(id)
+            && !sequence.found.missing.is_empty()
+            && ui.button("Copy missing frames").clicked()
+        {
+            ui.ctx().copy_text(sequence.found.missing_text());
+            ui.close();
+        }
+    });
+    response
+}
+
+struct Columns {
+    name: (f32, f32),
+    kind: Option<(f32, f32)>,
+    size: (f32, f32),
+    modified: Option<(f32, f32)>,
+}
+
+impl Columns {
+    /// Narrow windows drop the less useful columns.
+    fn new(left: f32, width: f32) -> Self {
+        let mut right = left + width - 8.0;
+        let mut take = |w: f32| {
+            right -= w;
+            (right, right + w)
+        };
+        let modified = (width > 460.0).then(|| take(140.0));
+        let size = take(90.0);
+        let kind = (width > 620.0).then(|| take(130.0));
+        Self { name: (left, right), kind, size, modified }
+    }
+}
+
+pub fn list(ui: &mut Ui, tab: &mut Tab, pinned: &HashSet<String>, actions: &mut Vec<Action>) {
+    let bar = ui.spacing().scroll.allocated_width();
+    let columns = Columns::new(ui.max_rect().left(), ui.available_width() - bar);
+    header(ui, tab, &columns, actions);
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    let mut area = ScrollArea::vertical()
+        .id_salt((tab.id, &tab.path, "list"))
+        .auto_shrink(false);
+    if let Some(offset) = tab.force_scroll {
+        area = area.vertical_scroll_offset(offset * tab.order.len() as f32 * ROW);
+    }
+    area.show_viewport(ui, |ui, view| {
+        let (top, left) = (ui.max_rect().top(), ui.max_rect().left());
+        let width = ui.available_width();
+        ui.set_height(tab.order.len() as f32 * ROW);
+        let row_rect =
+            |i: usize| Rect::from_min_size(pos2(left, top + i as f32 * ROW), vec2(width, ROW));
+        scroll_to_selected(ui, tab, row_rect);
+
+        tab.columns = 1;
+        tab.page = ((view.height() / ROW) as usize).max(1);
+        let last = ((view.bottom() / ROW).ceil() as usize).min(tab.order.len());
+        let first = ((view.top() / ROW) as usize).min(last);
+        for i in first..last {
+            let id = tab.order[i];
+            let rect = row_rect(i);
+            let response = item_input(ui, rect, tab, id, pinned, actions);
+            list_row(ui, rect, tab, id, &columns, response.hovered());
+        }
+    });
+}
+
+fn scroll_to_selected(ui: &Ui, tab: &mut Tab, rect_of: impl Fn(usize) -> Rect) {
+    if std::mem::take(&mut tab.scroll_to_selected)
+        && let Some(selected) = tab.selected
+        && let Some(i) = tab.order.iter().position(|&id| id == selected)
+    {
+        ui.scroll_to_rect_animation(rect_of(i), None, egui::style::ScrollAnimation::none());
+    }
+}
+
+fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), HEADER), Sense::hover());
+    let mut cell = |sort: SortBy, (left, right): (f32, f32), align_right: bool| {
+        let cell = Rect::from_x_y_ranges(left..=right, rect.y_range());
+        let response = ui.interact(cell, Id::unique(("header", sort.label())), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, sort.label())
+        });
+        let active = tab.params.sort == sort;
+        let color = if active || response.hovered() { theme::TEXT } else { theme::WEAK };
+        let arrow = match (active, tab.params.descending) {
+            (false, _) => "",
+            (_, false) => " ▲",
+            (_, true) => " ▼",
+        };
+        let (x, align) = if align_right {
+            (right - 10.0, Align2::RIGHT_CENTER)
+        } else {
+            (left + PAD, Align2::LEFT_CENTER)
+        };
+        let text = format!("{}{arrow}", sort.label());
+        let font = FontId::proportional(12.5);
+        ui.painter().text(pos2(x, rect.center().y), align, text, font, color);
+        if response.clicked() {
+            actions.push(Action::Sort(sort));
+        }
+    };
+    cell(SortBy::Name, columns.name, false);
+    if let Some(kind) = columns.kind {
+        cell(SortBy::Type, kind, false);
+    }
+    cell(SortBy::Size, columns.size, true);
+    if let Some(modified) = columns.modified {
+        cell(SortBy::Modified, modified, false);
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
+}
+
+fn list_row(ui: &Ui, rect: Rect, tab: &Tab, id: ItemId, columns: &Columns, hovered: bool) {
+    let folder = &tab.folder;
+    let entry = folder.entry(id);
+    theme::row_background(ui, rect.shrink2(vec2(4.0, 1.0)), tab.selected == Some(id), hovered);
+    let y = rect.center().y;
+    let left = columns.name.0 + PAD;
+    icon(ui, Rect::from_center_size(pos2(left + 8.0, y), vec2(18.0, 18.0)), folder, id);
+
+    let mut right = columns.name.1 - 10.0;
+    if let Some((frames, missing)) = frame_labels(folder, id) {
+        right = text_right(ui, right, y, &frames, theme::WEAK) - 10.0;
+        if let Some(missing) = missing {
+            right = text_right(ui, right, y, &missing, theme::WARN) - 10.0;
+        }
+    }
+    let color = if entry.is_hidden() { theme::WEAK } else { theme::TEXT };
+    text_elided(ui, left + 26.0, y, right - left - 26.0, &entry.name, 13.5, color);
+
+    if let Some((left, right)) = columns.kind {
+        let text = type_label(folder, id);
+        text_elided(ui, left + PAD, y, right - left - PAD, &text, 12.5, theme::WEAK);
+    }
+    if !entry.is_dir() {
+        text_right(ui, columns.size.1 - 10.0, y, &format_size(entry.size), theme::WEAK);
+    }
+    if let Some((left, right)) = columns.modified {
+        let text = format_time(entry.modified);
+        text_elided(ui, left + PAD, y, right - left - PAD, &text, 12.5, theme::WEAK);
+    }
+}
+
+fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId) {
+    let entry = folder.entry(id);
+    let icon = if !entry.is_dir() {
+        icons::file(entry.ext(), folder.sequence(id).is_some())
+    } else if winfs::server_of(&folder.path).is_some() && !winfs::is_wsl(&folder.path) {
+        Icon::FolderNetwork
+    } else {
+        icons::folder(ui, &folder.path.join(&entry.name))
+    };
+    icons::paint(ui, rect, icon, if entry.is_hidden() { 0.6 } else { 1.0 });
+}
+
+fn wants_thumbnail(entry: &Entry) -> bool {
+    !entry.is_dir() && !entry.is_cloud_only() && thumbs::is_supported(entry.ext())
+}
+
+/// The thumbnail, or an icon until it is ready. It sits on the bottom edge, next
+/// to the name below it, however wide or tall the image is.
+fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs) {
+    let file = folder.thumbnail_file(id);
+    let texture = wants_thumbnail(file)
+        .then(|| thumbs.get((folder.path.join(&file.name), file.modified)))
+        .flatten();
+    let Some(texture) = texture else {
+        let side = rect.width().min(rect.height());
+        // The drawings have some empty space at the bottom themselves.
+        let center = pos2(rect.center().x, rect.bottom() - side * 0.44);
+        return icon(ui, Rect::from_center_size(center, vec2(side, side)), folder, id);
+    };
+    let size = texture.resolution_vec2();
+    let mut scale = (rect.width() / size.x).min(rect.height() / size.y);
+    if size.max_elem() < 256.0 {
+        // The image itself is this small. Do not blow it up.
+        scale = scale.min(1.0);
+    }
+    let size = size * scale;
+    let area = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(texture.id(), area, uv, Color32::WHITE);
+}
+
+pub fn grid(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    thumbs: &mut Thumbs,
+    tile: f32,
+    pinned: &HashSet<String>,
+    actions: &mut Vec<Action>,
+) {
+    let picture_height = (tile * 0.66).round();
+    // Room for two lines of text.
+    let cell = vec2(tile + GAP, picture_height + NAME + 6.0);
+    ui.add_space(6.0);
+    let mut area = ScrollArea::vertical()
+        .id_salt((tab.id, &tab.path, "grid"))
+        .auto_shrink(false);
+    if let Some(offset) = tab.force_scroll {
+        let rows = tab.order.len().div_ceil(tab.columns);
+        area = area.vertical_scroll_offset(offset * rows as f32 * cell.y);
+    }
+    area.show_viewport(ui, |ui, view| {
+        let (top, left) = (ui.max_rect().top(), ui.max_rect().left() + GAP);
+        let columns = (((ui.available_width() - GAP) / cell.x) as usize).max(1);
+        let rows = tab.order.len().div_ceil(columns);
+        ui.set_height(rows as f32 * cell.y);
+        let tile_rect = |i: usize| {
+            let (row, column) = (i / columns, i % columns);
+            let min = pos2(left + column as f32 * cell.x, top + row as f32 * cell.y);
+            Rect::from_min_size(min, cell - vec2(GAP, 2.0))
+        };
+        scroll_to_selected(ui, tab, tile_rect);
+
+        tab.columns = columns;
+        tab.page = ((view.height() / cell.y) as usize).max(1) * columns;
+        let last = ((view.bottom() / cell.y).ceil() as usize * columns).min(tab.order.len());
+        let first = ((view.top() / cell.y) as usize * columns).min(last);
+        for i in first..last {
+            let id = tab.order[i];
+            let rect = tile_rect(i);
+            let response = item_input(ui, rect, tab, id, pinned, actions);
+            theme::row_background(ui, rect, tab.selected == Some(id), response.hovered());
+            let image = Rect::from_min_size(rect.min, vec2(tile, picture_height));
+            let image = image.shrink2(vec2(6.0, 0.0)).with_min_y(rect.top() + 6.0);
+            picture(ui, image, &tab.folder, id, thumbs);
+            if let Some((frames, missing)) = frame_labels(&tab.folder, id) {
+                badge(ui, image.left_bottom(), Align2::LEFT_BOTTOM, &frames, theme::TEXT);
+                if let Some(missing) = missing {
+                    badge(ui, image.left_top(), Align2::LEFT_TOP, &missing, theme::WARN);
+                }
+            }
+
+            let mut job = LayoutJob::simple(
+                tab.folder.entry(id).name.clone(),
+                FontId::proportional(12.5),
+                theme::TEXT,
+                tile - 10.0,
+            );
+            job.wrap.max_rows = 2;
+            job.halign = Align::Center;
+            let galley = ui.painter().layout_job(job);
+            let at = pos2(rect.center().x, rect.top() + picture_height + 3.0);
+            ui.painter().galley(at, galley, theme::TEXT);
+        }
+    });
+}
+
+fn badge(ui: &Ui, at: egui::Pos2, anchor: Align2, text: &str, color: Color32) {
+    let galley =
+        ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(11.0), color);
+    let rect = anchor.anchor_size(at, galley.size() + vec2(10.0, 4.0));
+    ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(190));
+    ui.painter().galley(rect.min + vec2(5.0, 2.0), galley, color);
+}
+
+pub fn details(ui: &mut Ui, tab: &Tab, thumbs: &mut Thumbs) {
+    let Some(id) = tab.selected else {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| ui.weak("Select an item to see its details"));
+        return;
+    };
+    let folder = &tab.folder;
+    let entry = folder.entry(id);
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (ui.available_width() * 0.7).min(260.0)),
+        Sense::hover(),
+    );
+    picture(ui, rect, folder, id, thumbs);
+    ui.add_space(8.0);
+    ui.add(egui::Label::new(egui::RichText::new(&entry.name).size(15.0).strong()).wrap());
+    ui.add_space(4.0);
+
+    egui::Grid::new("facts").num_columns(2).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+        let mut fact = |name: &str, value: String| {
+            ui.weak(name);
+            ui.label(value);
+            ui.end_row();
+        };
+        fact("Type", type_label(folder, id));
+        if !entry.is_dir() {
+            fact("Size", format_size(entry.size));
+        }
+        fact("Modified", format_time(entry.modified));
+        if let Some(sequence) = folder.sequence(id) {
+            let found = &sequence.found;
+            fact("Frames", format_count(found.files.len()));
+            fact("Range", found.format_range((found.first, found.last)));
+        }
+        if entry.is_cloud_only() {
+            fact("Status", "Online only".into());
+        }
+    });
+
+    let Some(sequence) = folder.sequence(id) else { return };
+    let found = &sequence.found;
+    ui.add_space(8.0);
+    ui.separator();
+    if found.missing.is_empty() {
+        ui.weak("No missing frames");
+        return;
+    }
+    ui.horizontal(|ui| {
+        let count = format_count(found.missing_count() as usize);
+        ui.colored_label(theme::WARN, format!("Missing frames: {count}"));
+        if ui.small_button("Copy").clicked() {
+            ui.ctx().copy_text(found.missing_text());
+        }
+    });
+    let height = ui.text_style_height(&egui::TextStyle::Monospace);
+    ScrollArea::vertical().id_salt(("missing", &tab.path, id)).auto_shrink(false).show_rows(
+        ui,
+        height,
+        found.missing.len(),
+        |ui, rows| {
+            for &range in &found.missing[rows] {
+                ui.monospace(found.format_range(range));
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers() {
+        assert_eq!(format_count(7), "7");
+        assert_eq!(format_count(50_000), "50,000");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_size(250 * 1024 * 1024), "250 MB");
+    }
+}

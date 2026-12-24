@@ -1,0 +1,434 @@
+//! A loaded folder, and the sorted + filtered view of it.
+//!
+//! A `Folder` never changes after it is built, so background threads and the UI
+//! share it through an `Arc` without locks.
+
+use std::cmp::Ordering;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+
+use crate::sequence::{self, Found};
+use crate::winfs::{self, ATTR_CLOUD_ONLY, ATTR_DIRECTORY, ATTR_HIDDEN, RawEntry};
+
+#[derive(Debug)]
+pub struct Entry {
+    pub name: String,
+    pub lower: String,
+    /// Compares bytewise in natural order: "a2" before "a10".
+    key: Box<[u8]>,
+    pub size: u64,
+    pub modified: u64,
+    pub attrs: u32,
+}
+
+impl Entry {
+    fn new(raw: RawEntry) -> Self {
+        let lower = raw.name.to_lowercase();
+        Self {
+            key: natural_key(&lower),
+            lower,
+            name: raw.name,
+            size: raw.size,
+            modified: raw.modified,
+            attrs: raw.attrs,
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.attrs & ATTR_DIRECTORY != 0
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.attrs & ATTR_HIDDEN != 0
+    }
+
+    pub fn is_cloud_only(&self) -> bool {
+        self.attrs & ATTR_CLOUD_ONLY != 0
+    }
+
+    /// Lowercase, without the dot. Empty for folders.
+    pub fn ext(&self) -> &str {
+        match self.lower.rfind('.') {
+            Some(dot) if dot > 0 && !self.is_dir() => &self.lower[dot + 1..],
+            _ => "",
+        }
+    }
+}
+
+/// Digit runs become '0', their length, then the digits, so that byte order
+/// equals numeric order.
+fn natural_key(lower: &str) -> Box<[u8]> {
+    let bytes = lower.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len() + 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            key.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let end = bytes[i..].iter().position(|b| !b.is_ascii_digit()).map_or(bytes.len(), |n| i + n);
+        let zeros = bytes[i..end].iter().take_while(|&&b| b == b'0').count();
+        let digits = &bytes[i + zeros..end];
+        key.push(b'0');
+        key.push(digits.len().min(255) as u8);
+        key.extend_from_slice(digits);
+        i = end;
+    }
+    key.into_boxed_slice()
+}
+
+/// A sequence, plus an `Entry` so it can be sorted and drawn like a file.
+#[derive(Debug)]
+pub struct Sequence {
+    pub entry: Entry,
+    pub found: Found,
+}
+
+/// Identifies one row: a plain entry, or a sequence when `>= entries.len()`.
+pub type ItemId = u32;
+
+#[derive(Debug, Default)]
+pub struct Folder {
+    pub path: PathBuf,
+    pub entries: Vec<Entry>,
+    pub sequences: Vec<Sequence>,
+    /// For each entry, whether a sequence contains it.
+    in_sequence: Vec<bool>,
+    pub hidden: usize,
+}
+
+impl Folder {
+    pub fn build(path: PathBuf, raw: Vec<RawEntry>) -> Self {
+        let entries: Vec<Entry> =
+            raw.into_par_iter().with_min_len(1024).map(Entry::new).collect();
+        let found = sequence::detect(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_dir() && !e.is_hidden())
+                .map(|(i, e)| (i as u32, e.name.as_str())),
+        );
+        let mut in_sequence = vec![false; entries.len()];
+        let sequences = found
+            .into_iter()
+            .map(|found| {
+                let (mut size, mut modified) = (0, 0);
+                for &file in &found.files {
+                    let entry = &entries[file as usize];
+                    in_sequence[file as usize] = true;
+                    size += entry.size;
+                    modified = modified.max(entry.modified);
+                }
+                let raw = RawEntry { name: found.name.clone(), size, modified, attrs: 0 };
+                Sequence { entry: Entry::new(raw), found }
+            })
+            .collect();
+        let hidden = entries.iter().filter(|e| e.is_hidden()).count();
+        Self { path, entries, sequences, in_sequence, hidden }
+    }
+
+    pub fn sequence(&self, id: ItemId) -> Option<&Sequence> {
+        self.sequences.get((id as usize).checked_sub(self.entries.len())?)
+    }
+
+    pub fn entry(&self, id: ItemId) -> &Entry {
+        match self.sequence(id) {
+            Some(sequence) => &sequence.entry,
+            None => &self.entries[id as usize],
+        }
+    }
+
+    /// The real file behind a row. For a sequence that is `pick(its files)`.
+    fn file(&self, id: ItemId, pick: impl Fn(&[u32]) -> u32) -> &Entry {
+        match self.sequence(id) {
+            Some(sequence) => &self.entries[pick(&sequence.found.files) as usize],
+            None => &self.entries[id as usize],
+        }
+    }
+
+    /// What opens on double-click. For a sequence, its first frame.
+    pub fn open_path(&self, id: ItemId) -> PathBuf {
+        self.path.join(&self.file(id, |files| files[0]).name)
+    }
+
+    /// The file used as thumbnail. For a sequence the middle frame, since the
+    /// first one is often black.
+    pub fn thumbnail_file(&self, id: ItemId) -> &Entry {
+        self.file(id, |files| files[files.len() / 2])
+    }
+
+    pub fn find(&self, name: &str) -> Option<ItemId> {
+        let sequences = self.sequences.iter().map(|s| &s.entry);
+        self.entries.iter().chain(sequences).position(|e| e.name == name).map(|i| i as ItemId)
+    }
+
+    fn all_ids(&self) -> std::ops::Range<ItemId> {
+        0..(self.entries.len() + self.sequences.len()) as ItemId
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortBy {
+    Name,
+    Type,
+    Size,
+    Modified,
+}
+
+impl SortBy {
+    pub const ALL: [Self; 4] = [Self::Name, Self::Type, Self::Size, Self::Modified];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Type => "Type",
+            Self::Size => "Size",
+            Self::Modified => "Modified",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ViewParams {
+    pub sort: SortBy,
+    pub descending: bool,
+    pub filter: String,
+    pub group_sequences: bool,
+    pub show_hidden: bool,
+}
+
+impl Default for ViewParams {
+    fn default() -> Self {
+        Self {
+            sort: SortBy::Name,
+            descending: false,
+            filter: String::new(),
+            group_sequences: true,
+            show_hidden: false,
+        }
+    }
+}
+
+/// Space separated words must all match. A word with `*` or `?` must match the whole name.
+struct Filter(Vec<String>);
+
+impl Filter {
+    fn new(text: &str) -> Self {
+        Self(text.to_lowercase().split_whitespace().map(String::from).collect())
+    }
+
+    fn matches(&self, lower_name: &str) -> bool {
+        self.0.iter().all(|word| {
+            if word.contains(['*', '?']) {
+                glob(word.as_bytes(), lower_name.as_bytes())
+            } else {
+                lower_name.contains(word.as_str())
+            }
+        })
+    }
+}
+
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut retry: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                retry = Some((p, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match &mut retry {
+                Some((star, from)) => {
+                    *from += 1;
+                    p = *star + 1;
+                    t = *from;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// Filters and sorts. Runs in the background; uses all cores for big folders.
+pub fn compute_view(folder: &Folder, params: &ViewParams) -> Vec<ItemId> {
+    let filter = Filter::new(&params.filter);
+    let visible = |&id: &ItemId| {
+        let entry = folder.entry(id);
+        if entry.is_hidden() && !params.show_hidden {
+            return false;
+        }
+        match folder.sequence(id) {
+            Some(sequence) => {
+                params.group_sequences
+                    && (filter.matches(&entry.lower)
+                        || sequence
+                            .found
+                            .files
+                            .iter()
+                            .any(|&f| filter.matches(&folder.entries[f as usize].lower)))
+            }
+            None => {
+                !(params.group_sequences && folder.in_sequence[id as usize])
+                    && filter.matches(&entry.lower)
+            }
+        }
+    };
+    let mut ids: Vec<ItemId> =
+        folder.all_ids().into_par_iter().with_min_len(1024).filter(visible).collect();
+
+    ids.par_sort_unstable_by(|&a, &b| {
+        let (a, b) = (folder.entry(a), folder.entry(b));
+        let by_name = || a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name));
+        let by_column = match params.sort {
+            SortBy::Name => by_name(),
+            SortBy::Type => a.ext().cmp(b.ext()),
+            SortBy::Size => a.size.cmp(&b.size),
+            SortBy::Modified => a.modified.cmp(&b.modified),
+        };
+        let by_column = if params.descending { by_column.reverse() } else { by_column };
+        // Folders stay on top in every order.
+        b.is_dir().cmp(&a.is_dir()).then(by_column).then_with(|| match params.sort {
+            SortBy::Name => Ordering::Equal,
+            _ => by_name(),
+        })
+    });
+    ids
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadStats {
+    /// Reading the directory from Windows.
+    pub scan: Duration,
+    /// Sort keys and sequence detection.
+    pub build: Duration,
+    /// First filter + sort.
+    pub view: Duration,
+}
+
+impl LoadStats {
+    pub fn total(&self) -> Duration {
+        self.scan + self.build + self.view
+    }
+}
+
+pub struct Loaded {
+    pub folder: Arc<Folder>,
+    pub order: Vec<ItemId>,
+    pub stats: LoadStats,
+    /// False for the partial results sent while a slow folder is still loading.
+    pub complete: bool,
+}
+
+/// Loads a folder. Slow folders also report partial results, at growing
+/// intervals so the repeated work stays small.
+pub fn load(
+    path: &Path,
+    params: &ViewParams,
+    cancel: &AtomicBool,
+    mut on_partial: impl FnMut(Loaded),
+) -> io::Result<Loaded> {
+    let start = Instant::now();
+    let finish = |raw: Vec<RawEntry>, scan: Duration, complete: bool| {
+        let build_start = Instant::now();
+        let folder = Folder::build(path.to_path_buf(), raw);
+        let view_start = Instant::now();
+        let order = compute_view(&folder, params);
+        let stats =
+            LoadStats { scan, build: view_start - build_start, view: view_start.elapsed() };
+        Loaded { folder: Arc::new(folder), order, stats, complete }
+    };
+    let mut next = Duration::from_millis(250);
+    let raw = winfs::scan(path, cancel, |so_far| {
+        if start.elapsed() >= next {
+            on_partial(finish(so_far.to_vec(), start.elapsed(), false));
+            next = start.elapsed() * 2;
+        }
+    })?;
+    Ok(finish(raw, start.elapsed(), true))
+}
+
+/// Subfolders for the tree, in natural order.
+pub fn subfolders(path: &Path) -> io::Result<Vec<String>> {
+    let raw = winfs::scan(path, &AtomicBool::new(false), |_| ())?;
+    let mut dirs: Vec<Entry> =
+        raw.into_iter().map(Entry::new).filter(|e| e.is_dir() && !e.is_hidden()).collect();
+    dirs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    Ok(dirs.into_iter().map(|e| e.name).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(names: &[&str]) -> Folder {
+        let raw = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| RawEntry {
+                name: name.trim_end_matches('/').into(),
+                size: 100 - i as u64,
+                modified: i as u64,
+                attrs: if name.ends_with('/') { ATTR_DIRECTORY } else { 0 },
+            })
+            .collect();
+        Folder::build(PathBuf::from(r"C:\t"), raw)
+    }
+
+    fn view(folder: &Folder, params: ViewParams) -> Vec<&str> {
+        compute_view(folder, &params).iter().map(|&id| folder.entry(id).name.as_str()).collect()
+    }
+
+    #[test]
+    fn natural_order_with_folders_first() {
+        let f = folder(&["a10.txt", "b/", "A2.txt", "a1.txt", "a/", "a.txt"]);
+        assert_eq!(
+            view(&f, ViewParams::default()),
+            ["a", "b", "a.txt", "a1.txt", "A2.txt", "a10.txt"]
+        );
+        let down = ViewParams { descending: true, ..Default::default() };
+        assert_eq!(view(&f, down), ["b", "a", "a10.txt", "A2.txt", "a1.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn sorts_by_other_columns() {
+        let f = folder(&["b.png", "a.txt", "c.jpg"]);
+        let by = |sort| view(&f, ViewParams { sort, ..Default::default() });
+        assert_eq!(by(SortBy::Type), ["c.jpg", "b.png", "a.txt"]);
+        assert_eq!(by(SortBy::Size), ["c.jpg", "a.txt", "b.png"]);
+        assert_eq!(by(SortBy::Modified), ["b.png", "a.txt", "c.jpg"]);
+    }
+
+    #[test]
+    fn filter_words_globs_and_sequences() {
+        let f = folder(&["Red Car.png", "red.txt", "f_01.png", "f_02.png", "f_04.png"]);
+        let filter = |text: &str| view(&f, ViewParams { filter: text.into(), ..Default::default() });
+        assert_eq!(filter("RED"), ["Red Car.png", "red.txt"]);
+        assert_eq!(filter("car red"), ["Red Car.png"]);
+        assert_eq!(filter("*.txt"), ["red.txt"]);
+        assert_eq!(filter("*.png"), ["f_01-04.png", "Red Car.png"]);
+        // Searching for one frame finds the sequence that holds it.
+        assert_eq!(filter("f_02"), ["f_01-04.png"]);
+        assert_eq!(filter("f_03"), Vec::<&str>::new());
+        let flat = ViewParams { group_sequences: false, ..Default::default() };
+        assert_eq!(view(&f, flat).len(), 5);
+    }
+
+    #[test]
+    fn glob_backtracks() {
+        assert!(glob(b"*a*b", b"xaab"));
+        assert!(glob(b"a?c*", b"abc"));
+        assert!(!glob(b"a?c", b"abcd"));
+        assert!(!glob(b"*b", b"abc"));
+    }
+}

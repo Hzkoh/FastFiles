@@ -1,0 +1,658 @@
+//! Runs the real interface without a window, using simulated mouse and keyboard.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, accesskit, pos2, vec2,
+};
+
+use crate::app::{Action, FastFiles, Msg, Options};
+use crate::icons::Icon;
+use crate::network::{Group, test_device};
+use crate::pages::Page;
+use crate::places::{Kind, Place, Probe, Status};
+use crate::settings::Store;
+use crate::sidebar::{Section, Source};
+use crate::tab::Login;
+use crate::winfs::{self, path_key};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fastfiles-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for sub in ["alpha", "alpha/inner", "beta"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in ["readme.txt", "red.txt", "blue.txt", "alpha/deep.txt"] {
+            std::fs::write(dir.join(file), file).unwrap();
+        }
+        for n in [1, 2, 3, 5] {
+            let image = image::RgbImage::from_pixel(400, 200, image::Rgb([n * 40, 90, 200]));
+            image.save(dir.join(format!("frame_{n:04}.png"))).unwrap();
+        }
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_file(settings_file(&self.0));
+    }
+}
+
+/// Next to the test folder, not in it, so it does not show up in listings.
+fn settings_file(dir: &Path) -> PathBuf {
+    dir.with_extension("settings.json")
+}
+
+struct Ui {
+    ctx: egui::Context,
+    app: FastFiles,
+    time: f64,
+    /// Label and position of everything on screen in the last frame.
+    nodes: Vec<(String, Rect)>,
+}
+
+impl Ui {
+    fn new(dir: &Path) -> Self {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let options = Options {
+            paths: vec![dir.to_path_buf()],
+            settings_file: Some(settings_file(dir)),
+            live_places: false,
+            window: 0,
+        };
+        let mut app = FastFiles::new(&ctx, options);
+        app.launch_files = false;
+        let mut ui = Self { ctx, app, time: 0.0, nodes: Vec::new() };
+        ui.settle();
+        ui
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.016;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        if let Some(update) = output.platform_output.accesskit_update {
+            self.nodes = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node): &(_, accesskit::Node)| {
+                    let b = node.bounds()?;
+                    let label = node.label().or(node.value())?.to_owned();
+                    let min = pos2(b.x0 as f32, b.y0 as f32);
+                    Some((label, Rect::from_min_max(min, pos2(b.x1 as f32, b.y1 as f32))))
+                })
+                .collect();
+        }
+    }
+
+    /// Runs frames until background work is done and drawn.
+    fn settle(&mut self) {
+        self.wait_for(|app| !app.tab().loading && !app.tab().view_pending());
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn wait_for(&mut self, done: impl Fn(&mut FastFiles) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.frame(vec![]);
+            if done(&mut self.app) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn key(&mut self, modifiers: Modifiers, key: Key) {
+        for pressed in [true, false] {
+            let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            self.frame(vec![event]);
+        }
+        self.settle();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.frame(vec![Event::Text(c.into())]);
+        }
+        self.settle();
+    }
+
+    /// Clicks the right-most item with this label (the tree is on the left).
+    fn click(&mut self, label: &str, times: usize) {
+        let found = self.nodes.iter().filter(|(l, _)| l == label);
+        let rect = found
+            .max_by(|a, b| a.1.left().total_cmp(&b.1.left()))
+            .unwrap_or_else(|| panic!("{label:?} is not on screen: {:?}", self.nodes))
+            .1;
+        self.click_at(rect.center(), times);
+    }
+
+    fn click_at(&mut self, pos: Pos2, times: usize) {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        for _ in 0..times {
+            for pressed in [true, false] {
+                let button = PointerButton::Primary;
+                let modifiers = Modifiers::NONE;
+                self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+            }
+        }
+        self.settle();
+    }
+
+    fn rows(&mut self) -> Vec<String> {
+        let tab = self.app.tab();
+        tab.order.iter().map(|&id| tab.folder.entry(id).name.clone()).collect()
+    }
+
+    fn path(&mut self) -> PathBuf {
+        self.app.tab().path.clone()
+    }
+
+    fn selected(&mut self) -> Option<String> {
+        let tab = self.app.tab();
+        tab.selected.map(|id| tab.folder.entry(id).name.clone())
+    }
+}
+
+#[test]
+fn browse_with_mouse_and_history() {
+    let dir = TempDir::new("browse");
+    let mut ui = Ui::new(&dir.0);
+    assert_eq!(
+        ui.rows(),
+        ["alpha", "beta", "blue.txt", "frame_0001-0005.png", "readme.txt", "red.txt"]
+    );
+    ui.click("alpha", 2);
+    assert_eq!(ui.path(), dir.0.join("alpha"));
+    assert_eq!(ui.rows(), ["inner", "deep.txt"]);
+
+    ui.key(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(ui.path(), dir.0);
+    // The folder you came out of is selected.
+    assert_eq!(ui.selected().as_deref(), Some("alpha"));
+    ui.key(Modifiers::ALT, Key::ArrowRight);
+    assert_eq!(ui.path(), dir.0.join("alpha"));
+    ui.key(Modifiers::ALT, Key::ArrowUp);
+    assert_eq!(ui.path(), dir.0);
+    ui.click("←", 1);
+    assert_eq!(ui.path(), dir.0.join("alpha"));
+
+    // Breadcrumb of the parent folder.
+    let name = dir.0.file_name().unwrap().to_string_lossy().into_owned();
+    ui.click(&name, 1);
+    assert_eq!(ui.path(), dir.0);
+}
+
+#[test]
+fn keyboard_selection_and_open() {
+    let dir = TempDir::new("keys");
+    let mut ui = Ui::new(&dir.0);
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(ui.selected().as_deref(), Some("alpha"));
+    ui.key(Modifiers::NONE, Key::End);
+    assert_eq!(ui.selected().as_deref(), Some("red.txt"));
+    ui.key(Modifiers::NONE, Key::Home);
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.path(), dir.0.join("beta"));
+    ui.key(Modifiers::NONE, Key::Backspace);
+    assert_eq!(ui.path(), dir.0);
+}
+
+#[test]
+fn typing_filters() {
+    let dir = TempDir::new("filter");
+    let mut ui = Ui::new(&dir.0);
+    ui.type_text("red");
+    assert_eq!(ui.app.tab().params.filter, "red");
+    assert_eq!(ui.rows(), ["red.txt"]);
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(ui.app.tab().params.filter, "");
+    assert_eq!(ui.rows().len(), 6);
+    ui.type_text("blue");
+    assert_eq!(ui.app.tab().params.filter, "blue");
+    assert_eq!(ui.rows(), ["blue.txt"]);
+    // Backspace edits the filter instead of going back.
+    ui.key(Modifiers::NONE, Key::Backspace);
+    assert_eq!(ui.app.tab().params.filter, "blu");
+    assert_eq!(ui.path(), dir.0);
+}
+
+#[test]
+fn sorting_and_sequences() {
+    let dir = TempDir::new("sort");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("Name", 1);
+    assert_eq!(ui.rows()[..3], ["beta", "alpha", "red.txt"]);
+    ui.click("Name", 1);
+    assert_eq!(ui.rows()[..3], ["alpha", "beta", "blue.txt"]);
+
+    ui.click("frame_0001-0005.png", 1);
+    let shown = |ui: &Ui, text: &str| ui.nodes.iter().any(|(label, _)| label == text);
+    assert!(shown(&ui, "Missing frames: 1"));
+    assert!(shown(&ui, "0004"));
+
+    ui.click("Sequences", 1);
+    assert_eq!(ui.rows().iter().filter(|n| n.starts_with("frame_")).count(), 4);
+}
+
+#[test]
+fn address_bar() {
+    let dir = TempDir::new("address");
+    let mut ui = Ui::new(&dir.0);
+    ui.key(Modifiers::CTRL, Key::L);
+    // The old path is selected, so typing replaces it.
+    ui.type_text(&dir.0.join("beta").to_string_lossy());
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.path(), dir.0.join("beta"));
+    assert!(ui.rows().is_empty());
+
+    // Even when the breadcrumbs fill the bar, its right end can be clicked.
+    let bar = ui.nodes.iter().find(|(label, _)| label == "Address bar").unwrap().1;
+    ui.click_at(bar.right_center() - vec2(15.0, 0.0), 1);
+    ui.type_text(r"C:\does not exist 4711");
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.app.tab().error.as_deref(), Some("This folder does not exist."));
+    ui.key(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(ui.path(), dir.0.join("beta"));
+    assert_eq!(ui.app.tab().error, None);
+}
+
+#[test]
+fn tabs_are_independent() {
+    let dir = TempDir::new("tabs");
+    let mut ui = Ui::new(&dir.0);
+    ui.type_text("red");
+    ui.key(Modifiers::CTRL, Key::T);
+    assert_eq!((ui.app.tabs.len(), ui.app.active), (2, 1));
+    assert_eq!(ui.app.tab().params.filter, "");
+    ui.key(Modifiers::CTRL, Key::Tab);
+    assert_eq!(ui.path(), dir.0);
+    assert_eq!(ui.rows(), ["red.txt"]);
+    ui.key(Modifiers::CTRL, Key::W);
+    assert_eq!((ui.app.tabs.len(), ui.app.active), (1, 0));
+    // The last tab stays.
+    ui.key(Modifiers::CTRL, Key::W);
+    assert_eq!(ui.app.tabs.len(), 1);
+}
+
+#[test]
+fn grid_loads_thumbnails() {
+    let dir = TempDir::new("grid");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("Sequences", 1);
+    ui.click("Grid", 1);
+    ui.wait_for(|app| app.thumbs.ready_count() == 4);
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.key(Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(ui.selected().as_deref(), Some("beta"));
+}
+
+impl Ui {
+    fn places(&mut self, source: Source, places: &[(&str, &Path, Kind)]) {
+        let places = places.iter().map(|(label, path, kind)| Place::new(*label, *path, *kind)).collect();
+        self.app.env.send(Msg::Places { source, places, done: true });
+        self.settle();
+    }
+
+    fn click_right(&mut self, label: &str) {
+        let pos = self.nodes.iter().find(|(l, _)| l == label).unwrap().1.center();
+        self.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+            self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+        self.settle();
+    }
+
+    /// The arrow in front of a sidebar item.
+    fn click_arrow(&mut self, label: &str) {
+        let row = self.in_sidebar(label);
+        self.click_at(row.left_center() + vec2(14.0, 0.0), 1);
+    }
+
+    fn in_sidebar(&self, label: &str) -> Rect {
+        let found = self.nodes.iter().find(|(l, r)| l == label && r.left() < 200.0 && r.top() > 76.0);
+        found.unwrap_or_else(|| panic!("{label:?} is not in the sidebar: {:?}", self.nodes)).1
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.nodes.iter().any(|(label, _)| label == text)
+    }
+
+    fn send(&mut self, msgs: Vec<Msg>) {
+        for msg in msgs {
+            self.app.env.send(msg);
+        }
+        self.settle();
+    }
+
+    fn sidebar(&self) -> Vec<String> {
+        self.app.sidebar.labels()
+    }
+}
+
+#[test]
+fn sidebar_sections_collapse_and_are_remembered() {
+    let dir = TempDir::new("sections");
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::Top, &[("Home", &dir.0, Kind::Home)]);
+    ui.places(Source::ThisPc, &[("Local Disk (Q:)", Path::new("Q:\\"), Kind::Drive)]);
+    let distro = Path::new(r"\\wsl.localhost\Distro");
+    assert!(!ui.sidebar().contains(&"[Linux]".into()));
+    ui.places(Source::Distros, &[("Distro", distro, Kind::Linux)]);
+    assert_eq!(
+        ui.sidebar(),
+        ["Home", "[Quick access]", "(Nothing here)", "[This PC]", "Local Disk (Q:)", "[Network]", "[Linux]", "Distro"]
+    );
+    // Network is closed until its arrow is clicked.
+    ui.click_arrow("Network");
+    assert!(ui.sidebar().contains(&"(No computers found)".into()));
+
+    ui.click_arrow("This PC");
+    // The arrow does not open the page.
+    assert_eq!(ui.path(), dir.0);
+    assert!(!ui.sidebar().contains(&"Local Disk (Q:)".into()));
+    drop(ui);
+    let saved = Store::open(Some(settings_file(&dir.0))).data.clone();
+    assert_eq!(saved.collapsed, ["This PC"]);
+
+    // A new start keeps This PC closed, and closes Network again.
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::ThisPc, &[("Local Disk (Q:)", Path::new("Q:\\"), Kind::Drive)]);
+    assert_eq!(ui.sidebar(), ["[Quick access]", "(Nothing here)", "[This PC]", "[Network]"]);
+}
+
+#[test]
+fn pin_and_unpin() {
+    let dir = TempDir::new("pins");
+    let mut ui = Ui::new(&dir.0);
+    let (red, music) = (dir.0.join("Red Pin"), dir.0.join("Music"));
+    ui.places(Source::WindowsPins, &[("Red Pin", &red, Kind::Folder), ("Music", &music, Kind::Folder)]);
+    // Music is also pinned in Windows here, and must not appear twice.
+    ui.places(Source::Music, &[("Music", &music, Kind::Folder)]);
+    let quick = |ui: &Ui| {
+        let labels = ui.sidebar();
+        labels.into_iter().skip(1).take_while(|l| l != "[This PC]").collect::<Vec<_>>()
+    };
+    assert_eq!(quick(&ui), ["Red Pin", "Music"]);
+
+    ui.click_right("alpha");
+    ui.click("Pin to Quick access", 1);
+    assert_eq!(quick(&ui), ["Red Pin", "Music", "alpha"]);
+    ui.click_right("Red Pin");
+    ui.click("Unpin from Quick access", 1);
+    assert_eq!(quick(&ui), ["Music", "alpha"]);
+    drop(ui);
+
+    let saved = Store::open(Some(settings_file(&dir.0))).data.clone();
+    assert_eq!((saved.pins, saved.unpinned), (vec![dir.0.join("alpha")], vec![red.clone()]));
+
+    // Both survive a restart, and pinning again brings the Windows pin back.
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::WindowsPins, &[("Red Pin", &red, Kind::Folder)]);
+    assert_eq!(quick(&ui), ["alpha"]);
+    ui.app.act(crate::app::Action::Pin(red));
+    ui.settle();
+    assert_eq!(quick(&ui), ["Red Pin", "alpha"]);
+    ui.app.act(crate::app::Action::Unpin(dir.0.join("alpha")));
+    assert_eq!(quick(&ui), ["Red Pin"]);
+}
+
+#[test]
+fn drives_come_go_and_go_offline() {
+    let dir = TempDir::new("drives");
+    let mut ui = Ui::new(&dir.0);
+    let (usb, nas) = (Path::new("Q:\\"), Path::new(r"\\nas\media"));
+    ui.places(Source::ThisPc, &[("USB Drive (Q:)", usb, Kind::Drive), ("NAS", nas, Kind::Network)]);
+    ui.app.env.send(Msg::Probed { key: path_key(usb), probe: Status::Online(Some("Stick (Q:)".into())).into() });
+    ui.settle();
+    assert_eq!(ui.sidebar()[2..5], ["[This PC]", "Stick (Q:)", "NAS"]);
+
+    // No answer yet is not offline. No answer for a while is.
+    ui.app.sidebar.stall(&path_key(nas), Duration::from_secs(2));
+    assert_eq!(ui.sidebar()[4], "NAS");
+    ui.app.sidebar.stall(&path_key(nas), Duration::from_secs(9));
+    assert_eq!(ui.sidebar()[4], "NAS OFFLINE");
+    // A late answer corrects it.
+    ui.app.env.send(Msg::Probed { key: path_key(nas), probe: Status::Online(None).into() });
+    ui.settle();
+    assert_eq!(ui.sidebar()[4], "NAS");
+
+    // An empty card reader is hidden, and a removed drive disappears.
+    ui.app.env.send(Msg::Probed { key: path_key(usb), probe: Status::NoMedia.into() });
+    ui.settle();
+    assert_eq!(ui.sidebar()[2..4], ["[This PC]", "NAS"]);
+    ui.places(Source::ThisPc, &[("NAS", nas, Kind::Network)]);
+    assert_eq!(ui.sidebar()[2..4], ["[This PC]", "NAS"]);
+}
+
+#[test]
+fn one_highlight_and_expanding() {
+    let dir = TempDir::new("highlight");
+    let mut ui = Ui::new(&dir.0);
+    let alpha = dir.0.join("alpha");
+    ui.places(Source::WindowsPins, &[("Pinned alpha", &alpha, Kind::Folder)]);
+    ui.places(Source::ThisPc, &[("Root", &dir.0, Kind::Drive)]);
+    let current = |ui: &mut Ui| {
+        let path = ui.path();
+        ui.app.sidebar.highlighted(&path)
+    };
+    // Not Home, although the folder is inside it too.
+    ui.places(Source::Top, &[("Home", dir.0.parent().unwrap(), Kind::Home)]);
+    assert_eq!(current(&mut ui), Some((Section::ThisPc, "Root".into())));
+
+    // The arrow opens the drive without leaving the current folder.
+    let root = ui.nodes.iter().find(|(l, r)| l == "Root" && r.top() > 76.0).unwrap().1;
+    ui.click_at(root.left_center() + vec2(16.0, 0.0), 1);
+    ui.wait_for(|app| app.sidebar.labels().contains(&"beta".into()));
+    ui.settle();
+    assert_eq!(ui.path(), dir.0);
+
+    // The same folder is listed twice. The one that was clicked is highlighted.
+    let nodes = ui.nodes.clone();
+    let left = |label: &str| {
+        nodes.iter().filter(|(l, r)| l == label && r.left() < 200.0 && r.top() > 76.0).map(|n| n.1).next().unwrap()
+    };
+    ui.click_at(left("alpha").center(), 1);
+    assert_eq!(ui.path(), alpha);
+    assert_eq!(current(&mut ui), Some((Section::ThisPc, "alpha".into())));
+    ui.click_at(left("Pinned alpha").center(), 1);
+    assert_eq!(current(&mut ui), Some((Section::QuickAccess, "Pinned alpha".into())));
+
+    // A folder that is not in the sidebar highlights the closest one above it.
+    ui.app.act(crate::app::Action::Navigate(alpha.join("inner")));
+    ui.settle();
+    assert_eq!(current(&mut ui), Some((Section::QuickAccess, "Pinned alpha".into())));
+}
+
+#[test]
+fn sidebar_can_follow_the_current_folder() {
+    let dir = TempDir::new("follow");
+    let mut ui = Ui::new(&dir.0.join("alpha").join("inner"));
+    ui.places(Source::ThisPc, &[("Root", &dir.0, Kind::Drive)]);
+    assert!(!ui.sidebar().contains(&"inner".into()));
+    ui.click("View", 1);
+    ui.click("Open sidebar to current folder", 1);
+    ui.wait_for(|app| app.sidebar.labels().contains(&"inner".into()));
+    let _ = std::fs::remove_file(settings_file(&dir.0.join("alpha").join("inner")));
+}
+
+#[test]
+fn shortcuts_to_folders_open_here() {
+    let dir = TempDir::new("links");
+    let target = dir.0.join("alpha");
+    crate::places::make_shortcut(&dir.0.join("My Drive.lnk"), &target);
+    let mut ui = Ui::new(&dir.0);
+    ui.click("My Drive.lnk", 2);
+    ui.wait_for(|app| app.tab().path == target);
+    ui.settle();
+    assert_eq!(ui.rows(), ["inner", "deep.txt"]);
+    ui.key(Modifiers::ALT, Key::ArrowLeft);
+    // A normal file goes nowhere.
+    ui.click("readme.txt", 2);
+    std::thread::sleep(Duration::from_millis(50));
+    ui.settle();
+    assert_eq!(ui.path(), dir.0);
+}
+
+#[test]
+fn refresh_keeps_selection() {
+    let dir = TempDir::new("refresh");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("red.txt", 1);
+    std::fs::write(dir.0.join("a new file.txt"), "x").unwrap();
+    ui.key(Modifiers::NONE, Key::F5);
+    assert!(ui.rows().contains(&"a new file.txt".into()));
+    assert_eq!(ui.selected().as_deref(), Some("red.txt"));
+}
+
+#[test]
+fn this_pc_page() {
+    let dir = TempDir::new("thispc");
+    let mut ui = Ui::new(&dir.0);
+    let (disk, nas) = (Path::new("Q:\\"), Path::new(r"\\nas\media"));
+    ui.places(Source::ThisPc, &[("Local Disk (Q:)", disk, Kind::Drive), ("NAS", nas, Kind::Network)]);
+    const GB: u64 = 1 << 30;
+    let space = Some(winfs::Space { free: 56 * GB, total: 930 * GB });
+    let status = Status::Online(Some("Films (Q:)".into()));
+    let speaker = test_device(r"::{X}\uuid:A1_MS", "Kitchen", Group::Media, "10.0.0.5", None);
+    ui.send(vec![
+        Msg::Probed { key: path_key(disk), probe: Probe { status, space, usb: true } },
+        Msg::Probed { key: path_key(nas), probe: Status::Offline.into() },
+        Msg::Media(vec![speaker]),
+    ]);
+
+    // The name opens the page, and only that is highlighted.
+    ui.click_at(ui.in_sidebar("This PC").center(), 1);
+    let page = Page::ThisPc.path();
+    assert_eq!(ui.path(), page);
+    assert_eq!(ui.app.sidebar.highlighted(&page).unwrap().1, "This PC");
+    let drives = ui.app.sidebar.drives();
+    assert_eq!((drives[0].label.as_str(), drives[0].icon), ("Films (Q:)", Icon::DriveUsb));
+    assert!(drives[0].space.unwrap().is_low());
+    assert!(drives[1].offline);
+
+    // A media device shows its details, a drive opens.
+    ui.click("Kitchen", 1);
+    assert_eq!(ui.path(), page);
+    assert!(ui.shows("10.0.0.5"));
+    assert!(ui.shows("Windows provides no web page for this device."));
+    ui.click("Films (Q:)", 1);
+    assert_eq!(ui.path(), disk);
+    // One up from a drive is This PC again.
+    ui.key(Modifiers::ALT, Key::ArrowUp);
+    assert_eq!(ui.path(), page);
+    // The address bar knows the page by its name.
+    ui.app.act(Action::Navigate(dir.0.clone()));
+    ui.settle();
+    ui.key(Modifiers::CTRL, Key::L);
+    ui.type_text("this pc");
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.path(), page);
+}
+
+#[test]
+fn network_page() {
+    let dir = TempDir::new("network");
+    let mut ui = Ui::new(&dir.0);
+    ui.click_at(ui.in_sidebar("Network").center(), 1);
+    assert_eq!(ui.path(), Page::Network.path());
+    let web = Some("http://10.0.0.1/");
+    let router = || Msg::Device(test_device("u:r", "Router X", Group::Infrastructure, "10.0.0.1", web));
+    let tv = Msg::Device(test_device("u:t", "Bedroom TV", Group::Other, "10.0.0.3", None));
+    let pc = || Msg::Device(test_device(r"\\pc", "PC", Group::Computers, "10.0.0.2", None));
+
+    // Results show up while the search is still running.
+    ui.send(vec![Msg::DeviceSearch { done: false }, router(), tv]);
+    assert!(ui.shows("Router X") && ui.shows("Network infrastructure") && ui.shows("Searching…"));
+    assert!(!ui.shows("Computers"));
+    ui.send(vec![pc(), Msg::DeviceSearch { done: true }]);
+    assert!(ui.shows("Computers") && !ui.shows("Searching…"));
+
+    ui.click("Router X", 1);
+    assert!(ui.shows("Open web page"));
+    ui.click("Bedroom TV", 1);
+    assert!(!ui.shows("Open web page"));
+
+    // The next search does not find the TV and the computer.
+    ui.send(vec![Msg::DeviceSearch { done: false }, router(), Msg::DeviceSearch { done: true }]);
+    let offline = |ui: &Ui, group| ui.app.network.devices(group)[0].1;
+    assert!(offline(&ui, Group::Other) && offline(&ui, Group::Computers));
+    assert!(!offline(&ui, Group::Infrastructure));
+    assert!(ui.shows("Offline"));
+    ui.click_arrow("Network");
+    assert!(ui.sidebar().contains(&"PC OFFLINE".into()));
+
+    // Shares appear below the computer. Its arrow leaves the page open.
+    ui.send(vec![Msg::DeviceSearch { done: false }, pc(), Msg::DeviceSearch { done: true }]);
+    ui.click_arrow("PC");
+    assert_eq!(ui.path(), Page::Network.path());
+    let shares = Ok(vec!["films".into(), "music".into()]);
+    ui.send(vec![Msg::Subfolders { path: r"\\pc".into(), result: shares }]);
+    assert!(ui.sidebar().contains(&"films".into()));
+
+    ui.type_text("router");
+    assert!(ui.nodes.iter().filter(|(l, _)| l == "PC").count() == 1, "only in the sidebar");
+}
+
+#[test]
+fn login_is_asked_once() {
+    let dir = TempDir::new("login");
+    let mut ui = Ui::new(&dir.0);
+    let denied = |ui: &mut Ui| {
+        let load_gen = ui.app.tab().load_number();
+        let result = Err(std::io::Error::from_raw_os_error(1326));
+        ui.send(vec![Msg::Folder { tab: 0, load_gen, result }]);
+    };
+    denied(&mut ui);
+    // The tests start no other programs, so this only waits.
+    assert_eq!(ui.app.tab().login, Login::Waiting);
+    let path = dir.0.clone();
+    ui.send(vec![Msg::SignedIn { path: path.clone(), result: Err(1223) }]);
+    // Cancelled: nothing opens again by itself, but there is a button.
+    assert_eq!(ui.app.tab().login, Login::Needed);
+    denied(&mut ui);
+    assert_eq!(ui.app.tab().login, Login::Needed);
+    ui.click("Sign in", 1);
+    assert_eq!(ui.app.tab().login, Login::Waiting);
+    // Signed in: the folder loads.
+    ui.send(vec![Msg::SignedIn { path, result: Ok(()) }]);
+    assert_eq!(ui.app.tab().login, Login::No);
+    assert_eq!(ui.rows().len(), 6);
+}
+
+#[test]
+fn tooltip_waits_and_stays_beside_the_sidebar() {
+    let dir = TempDir::new("tooltip");
+    let mut ui = Ui::new(&dir.0);
+    ui.places(Source::ThisPc, &[("Root", &dir.0, Kind::Drive), ("Next", Path::new("Q:\\"), Kind::Drive)]);
+    let row = ui.in_sidebar("Root");
+    let tip = dir.0.to_string_lossy().into_owned();
+    ui.frame(vec![Event::PointerMoved(row.center())]);
+    let mut waited = 0.0;
+    while !ui.shows(&tip) {
+        ui.frame(vec![]);
+        waited += 0.016;
+        assert!(waited < 2.0, "no tooltip");
+    }
+    assert!((0.65..0.85).contains(&waited), "after {waited} s");
+    ui.frame(vec![]);
+    let tip = ui.nodes.iter().find(|(l, _)| *l == tip).unwrap().1;
+    assert!(tip.left() >= row.right(), "{tip:?} covers the sidebar {row:?}");
+}
