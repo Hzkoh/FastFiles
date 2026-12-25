@@ -17,7 +17,8 @@ A fast file explorer for Windows, written in Rust with [egui](https://github.com
   DPX and camera RAW files
 - **Image sequences:** `frame_0001-0291.png` is shown as one item, with a list of missing frames
 - **Quick preview:** press Space to see a photo, a video's picture or a text file large.
-  Sequences play, with a timeline that shows the missing frames.
+  Sequences play, with a timeline that shows the missing frames. Numbered phone and camera
+  photos are shown one by one.
 - Filter while typing, sorting, and groups by date or month
 - Search in all subfolders, with results while it runs and a Stop button
 - Copy, move, rename and delete through Windows itself, with the Recycle Bin and undo (Ctrl+Z)
@@ -59,8 +60,10 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
 | Enter in the search box | Search in all subfolders |
 | Enter, double-click | Open the folder, or the file in its default program |
 | Alt+Left / Right / Up | Back / forward / parent folder (Backspace also goes back) |
-| Space | Preview. Arrow keys show the next file, F11 fills the screen, Space or Esc closes |
-| P / , / . in the preview | Play or pause a sequence / one frame back / one frame forward |
+| Space | Preview. F11 fills the screen, Space or Esc closes |
+| Left / Right, or < / > in the preview | Previous / next picture, or frame of a sequence |
+| Up / Down in the preview | Previous / next file |
+| P in the preview | Play or pause a sequence |
 | Ctrl+L | Type a path |
 | Ctrl+N | New window |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New / close / next tab |

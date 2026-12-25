@@ -35,6 +35,20 @@ pub struct Found {
 }
 
 impl Found {
+    /// Whether these are rather photos that a phone or camera has numbered, or
+    /// pictures that were collected, than the frames of something that moves.
+    pub fn is_photos(&self) -> bool {
+        const EXTENSIONS: &[&str] = &["jpg", "jpeg", "jpe", "heic", "avif", "webp", "gif", "dng", "cr2", "cr3", "nef", "arw"];
+        const NAMES: &[&str] = &[
+            "img", "dsc", "pxl", "mvimg", "cimg", "gopr", "dji", "sam_", "wp_", "photo", "screenshot", "scan",
+        ];
+        let name = self.name.to_lowercase();
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        // Programs that render write 0001, or start at a number such as 1000.
+        let loose = self.pad < 2 && self.first < 100;
+        loose || EXTENSIONS.contains(&ext) || NAMES.iter().any(|start| name.starts_with(start))
+    }
+
     pub fn missing_count(&self) -> u32 {
         self.missing.iter().map(|(a, b)| b - a + 1).sum()
     }
@@ -207,6 +221,19 @@ mod tests {
         assert_eq!(found[0].missing, [(12, 12), (45, 47)]);
         assert_eq!(found[0].missing_count(), 4);
         assert_eq!(found[0].missing_text(), "0012, 0045-0047");
+    }
+
+    #[test]
+    fn photos_are_not_frames() {
+        let photos = |name: &str, first, pad| {
+            Found { name: name.into(), files: vec![], first, last: first + 9, pad, missing: vec![] }.is_photos()
+        };
+        assert!(photos("IMG_1234-1243.JPG", 1234, 4));
+        assert!(photos("IMG_1234-1243.png", 1234, 4));
+        assert!(photos("holiday 1-10.png", 1, 1));
+        assert!(photos("shot_0001-0010.jpg", 1, 4));
+        assert!(!photos("0001-0010.png", 1, 4));
+        assert!(!photos("render_1000-1009.exr", 1000, 1));
     }
 
     #[test]

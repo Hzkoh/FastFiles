@@ -31,6 +31,7 @@ macro_rules! glyphs {
 glyphs! {
     Back "back"
     ChevronDown "chevron_down"
+    ChevronLeft "chevron_left"
     ChevronRight "chevron_right"
     Clock "clock"
     CloseTab "close_tab"

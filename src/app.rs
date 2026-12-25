@@ -916,6 +916,10 @@ impl FastFiles {
         if folder.entry(id).is_dir() {
             return self.act(Action::Navigate(path));
         }
+        self.open_file(path);
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
         let (env, launch) = (self.env.clone(), self.launch_files);
         let (tab, from) = (self.tab().id, self.tab().path.clone());
         std::thread::spawn(move || {
@@ -1086,6 +1090,7 @@ impl FastFiles {
         match shown.inner {
             Some(Wish::Close) => self.close_preview(),
             Some(Wish::FullScreen) => self.full_screen(),
+            Some(Wish::Go(by)) => self.go(by),
             _ => {}
         }
         true
@@ -1100,34 +1105,62 @@ impl FastFiles {
         if pressed(Key::F11) || pressed(Key::F) {
             self.full_screen();
         }
-        for (key, by) in [
-            (Key::ArrowLeft, -1),
-            (Key::ArrowUp, -1),
-            (Key::ArrowRight, 1),
-            (Key::ArrowDown, 1),
-            (Key::Home, isize::MIN + 1),
-            (Key::End, isize::MAX),
-        ] {
+        for (key, by) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
             if pressed(key) {
-                self.tab().move_by(by, false);
+                self.go(by);
             }
         }
-        if let Some(preview) = &mut self.preview {
-            for (key, by) in [(Key::Comma, -1), (Key::Period, 1)] {
-                if pressed(key) {
-                    preview.step(by);
-                }
+        // As text, because < and > are on other keys on each keyboard.
+        let typed = ctx.input(|i| {
+            let signs = i.events.iter().filter_map(|e| match e {
+                egui::Event::Text(text) => match text.as_str() {
+                    "<" | "," => Some(-1),
+                    ">" | "." => Some(1),
+                    _ => None,
+                },
+                _ => None,
+            });
+            signs.collect::<Vec<isize>>()
+        });
+        for by in typed {
+            self.go(by);
+        }
+        for (key, by) in
+            [(Key::ArrowUp, -1), (Key::ArrowDown, 1), (Key::Home, isize::MIN + 1), (Key::End, isize::MAX)]
+        {
+            if pressed(key) {
+                self.go_to_file(by, false);
             }
-            if pressed(Key::P) {
-                preview.toggle_play();
-            }
+        }
+        if let Some(preview) = &mut self.preview
+            && pressed(Key::P)
+        {
+            preview.toggle_play();
         }
         if pressed(Key::Enter)
             && let Some(id) = self.tab().cursor
         {
+            let photo = self.preview.as_ref().and_then(|p| p.photo()).map(Path::to_path_buf);
             self.close_preview();
-            actions.push(Action::Open(id));
+            match photo {
+                Some(photo) => self.open_file(photo),
+                None => actions.push(Action::Open(id)),
+            }
         }
+    }
+
+    /// To the next picture: of the same sequence, or else the next file.
+    fn go(&mut self, by: isize) {
+        if !self.preview.as_mut().is_some_and(|preview| preview.step(by)) {
+            self.go_to_file(by, by < 0);
+        }
+    }
+
+    fn go_to_file(&mut self, by: isize, backwards: bool) {
+        if let Some(preview) = &mut self.preview {
+            preview.backwards = backwards;
+        }
+        self.tab().move_by(by, false);
     }
 
     fn selected_device(&self, page: Page) -> Option<(&Device, bool)> {

@@ -204,6 +204,14 @@ impl Folder {
         }
     }
 
+    /// The frames of a sequence, or the entry itself.
+    pub fn frames(&self, id: ItemId) -> Vec<&Entry> {
+        match self.sequence(id) {
+            Some(sequence) => sequence.found.files.iter().map(|&f| &self.entries[f as usize]).collect(),
+            None => vec![self.entry(id)],
+        }
+    }
+
     pub fn sequence(&self, id: ItemId) -> Option<&Sequence> {
         self.sequences.get((id as usize).checked_sub(self.entries.len())?)
     }

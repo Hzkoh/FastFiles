@@ -1397,7 +1397,7 @@ fn preview_with_space() {
     ui.type_text("x");
     assert_eq!(ui.app.tab().params.filter, "");
 
-    // The arrow keys go on to the sequence, which plays.
+    // The arrow keys go on to the sequence, which plays. It is not made of photos.
     ui.key(Modifiers::NONE, Key::ArrowRight);
     assert_eq!(ui.selected().as_deref(), Some("frame_0001-0005.png"));
     assert!(ui.app.preview.as_ref().unwrap().playing);
@@ -1406,13 +1406,20 @@ fn preview_with_space() {
     assert!(!ui.app.preview.as_ref().unwrap().playing);
     // Every frame can be looked at. The fourth is missing and keeps the third.
     let at = ui.previewed().0 as isize;
-    ui.app.preview.as_mut().unwrap().step(-at);
+    assert!(ui.app.preview.as_mut().unwrap().step(-at));
     for (at, drawn) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 4)] {
         ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(drawn));
         assert_eq!(ui.previewed().0, at);
-        ui.key(Modifiers::NONE, Key::Period);
+        if at < 4 {
+            ui.type_text(".");
+        }
     }
-    assert_eq!(ui.previewed().0, 0);
+    // After the last frame comes the next file, and back again.
+    ui.type_text(">");
+    assert_eq!(ui.selected().as_deref(), Some("readme.txt"));
+    ui.click("Previous", 1);
+    assert_eq!(ui.selected().as_deref(), Some("frame_0001-0005.png"));
+    ui.click("Pause", 1);
     let bar = ui.nodes.iter().find(|(label, _)| label == "Timeline").unwrap().1;
     ui.click_at(bar.right_center() - vec2(10.0, 0.0), 1);
     assert_eq!(ui.previewed().0, 4);
@@ -1428,6 +1435,57 @@ fn preview_with_space() {
     ui.type_text("red");
     ui.key(Modifiers::NONE, Key::Space);
     assert!(ui.app.preview.is_none());
+}
+
+#[test]
+fn preview_goes_through_photos() {
+    let dir = TempDir::new("photos");
+    for n in [1234u32, 1235, 1237] {
+        let color = image::Rgb([(n - 1200) as u8 * 5, 80, 60]);
+        image::RgbImage::from_pixel(60, 40, color).save(dir.0.join(format!("IMG_{n}.jpg"))).unwrap();
+    }
+    let mut ui = Ui::new(&dir.0);
+    ui.click("IMG_1234-1237.jpg", 1);
+    ui.key(Modifiers::NONE, Key::Space);
+    let name = |ui: &Ui| {
+        let photo = ui.app.preview.as_ref().unwrap().photo();
+        photo.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+    };
+    // Photos do not play on their own, and the one in between is not missed.
+    assert!(!ui.app.preview.as_ref().unwrap().playing);
+    for (at, shown) in ["IMG_1234.jpg", "IMG_1235.jpg", "IMG_1237.jpg"].into_iter().enumerate() {
+        ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(at));
+        assert_eq!(name(&ui).as_deref(), Some(shown));
+        match at {
+            0 => ui.click("Next", 1),
+            1 => ui.type_text(">"),
+            _ => ui.key(Modifiers::NONE, Key::ArrowRight),
+        }
+    }
+    assert_eq!(ui.selected().as_deref(), Some("readme.txt"));
+    // Backwards it starts with the last photo.
+    ui.type_text("<");
+    assert_eq!(name(&ui).as_deref(), Some("IMG_1237.jpg"));
+    ui.click("Previous", 1);
+    assert_eq!(name(&ui).as_deref(), Some("IMG_1235.jpg"));
+    ui.key(Modifiers::NONE, Key::ArrowLeft);
+    ui.key(Modifiers::NONE, Key::ArrowLeft);
+    assert_eq!(ui.selected().as_deref(), Some("frame_0001-0005.png"));
+    // At both ends there is nothing more.
+    ui.key(Modifiers::NONE, Key::Home);
+    assert!(ui.has("Next") && !ui.has("Previous"));
+    ui.key(Modifiers::NONE, Key::End);
+    assert!(!ui.has("Next") && ui.has("Previous"));
+
+    // Photos with normal names.
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.click("Sequences", 1);
+    ui.click("IMG_1234.jpg", 1);
+    ui.key(Modifiers::NONE, Key::Space);
+    ui.type_text(">");
+    assert_eq!(ui.selected().as_deref(), Some("IMG_1235.jpg"));
+    ui.click("Previous", 1);
+    assert_eq!(ui.selected().as_deref(), Some("IMG_1234.jpg"));
 }
 
 #[test]

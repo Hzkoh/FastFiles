@@ -43,6 +43,13 @@ struct Work {
 
 type Shared = Arc<(Mutex<Work>, Condvar)>;
 
+struct Frame {
+    path: PathBuf,
+    size: u64,
+    /// Reading it would download it.
+    online: bool,
+}
+
 /// What is shown, so that a changed file is loaded again.
 #[derive(PartialEq)]
 struct Shown {
@@ -54,7 +61,11 @@ struct Shown {
 pub struct Preview {
     shown: Option<Shown>,
     /// One for each frame. `None`: this frame is missing.
-    frames: Arc<Vec<Option<PathBuf>>>,
+    frames: Arc<Vec<Option<Frame>>>,
+    /// These are numbered photos to look at one by one, not something that plays.
+    photos: bool,
+    /// Start with the last photo, because the user goes backwards.
+    pub backwards: bool,
     /// Number of the first frame, and how many digits are written.
     first: u32,
     pad: usize,
@@ -81,6 +92,8 @@ impl Preview {
         Self {
             shown: None,
             frames: Arc::default(),
+            photos: false,
+            backwards: false,
             first: 0,
             pad: 0,
             shared: Shared::default(),
@@ -123,26 +136,49 @@ impl Preview {
         (self.first, self.pad, self.frames) = match folder.sequence(id) {
             Some(sequence) => {
                 let found = &sequence.found;
-                let files = folder.files(id);
-                (found.first, found.pad, Arc::new(with_gaps(files, found.first, found.last, &found.missing)))
+                self.photos = found.is_photos();
+                let frames = folder.frames(id).into_iter().map(|entry| Frame {
+                    path: folder.path_of(entry),
+                    size: entry.size,
+                    online: entry.is_cloud_only(),
+                });
+                match self.photos {
+                    // A deleted photo is not missed.
+                    true => (1, 1, Arc::new(frames.map(Some).collect())),
+                    false => {
+                        let slots = with_gaps(frames.collect(), found.first, found.last, &found.missing);
+                        (found.first, found.pad, Arc::new(slots))
+                    }
+                }
             }
             // Reading a file that is only online would download it.
             None if entry.is_dir() || entry.is_cloud_only() => Default::default(),
-            None => (0, 0, Arc::new(vec![Some(now.file.clone())])),
+            None => {
+                let frame = Frame { path: now.file.clone(), size: entry.size, online: false };
+                (0, 0, Arc::new(vec![Some(frame)]))
+            }
         };
         let several = self.frames.len() > 1;
+        self.photos &= several;
+        for (i, frame) in self.frames.iter().enumerate() {
+            if frame.as_ref().is_some_and(|frame| frame.online) {
+                self.loaded.insert(i, Loaded::Nothing);
+            }
+        }
         if !same {
-            (self.at, self.playing) = (0, several);
+            self.playing = several && !self.photos;
+            self.at = if self.photos && self.backwards { self.frames.len() - 1 } else { 0 };
         }
         self.at = self.at.min(self.frames.len().saturating_sub(1));
         self.due = Instant::now();
-        self.side = if several { side.min(FRAME_SIDE) } else { side };
+        self.side = if several && !self.photos { side.min(FRAME_SIDE) } else { side };
         self.shown = Some(now);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads = if several { (cores / 2).clamp(2, 8) } else { self.frames.len() };
         for _ in 0..threads {
             let (shared, frames, side, ctx) = (self.shared.clone(), self.frames.clone(), self.side, ctx.clone());
-            std::thread::spawn(move || worker(&shared, &frames, side, &ctx));
+            let measure = self.photos || !several;
+            std::thread::spawn(move || worker(&shared, &frames, side, measure, &ctx));
         }
     }
 
@@ -150,11 +186,21 @@ impl Preview {
         self.frames.len() > 1
     }
 
-    pub fn step(&mut self, by: isize) {
-        if self.is_sequence() {
+    /// Goes to the next or previous picture of a sequence. Returns false if there is
+    /// none, so that it is the turn of the next file.
+    pub fn step(&mut self, by: isize) -> bool {
+        let to = self.at.checked_add_signed(by).filter(|&to| to < self.frames.len());
+        if let Some(to) = to {
             self.playing = false;
-            self.at = (self.at as isize + by).rem_euclid(self.frames.len() as isize) as usize;
+            self.at = to;
         }
+        to.is_some()
+    }
+
+    /// The photo of several that is shown now.
+    pub fn photo(&self) -> Option<&Path> {
+        let frame = self.frames.get(self.at).filter(|_| self.photos)?;
+        frame.as_ref().map(|frame| frame.path.as_path())
     }
 
     pub fn toggle_play(&mut self) {
@@ -207,10 +253,14 @@ impl Preview {
         }
         let ahead = self.ahead();
         let at = self.at;
+        // One by one, in both directions.
+        let looking = self.photos && !self.playing;
         if self.bytes > BUDGET {
             let bytes = &mut self.bytes;
             self.loaded.retain(|&frame, loaded| {
-                let keep = (frame + count - at) % count < ahead;
+                let near = if looking { frame.abs_diff(at) <= 2 } else { (frame + count - at) % count < ahead };
+                // Those need no memory.
+                let keep = near || matches!(loaded, Loaded::Nothing);
                 if !keep {
                     *bytes -= bytes_of(loaded);
                 }
@@ -225,9 +275,12 @@ impl Preview {
         let known = |frame: &usize| {
             self.loaded.contains_key(frame) || work.busy.contains(frame) || work.done.iter().any(|(f, _)| f == frame)
         };
-        let wanted: Vec<usize> = (0..range.max(1))
-            .rev()
-            .map(|i| (at + i) % count)
+        let order: Vec<usize> = match looking {
+            true => [at.checked_sub(1), Some(at + 2), Some(at + 1), Some(at)].into_iter().flatten().filter(|&i| i < count).collect(),
+            false => (0..range.max(1)).rev().map(|i| (at + i) % count).collect(),
+        };
+        let wanted: Vec<usize> = order
+            .into_iter()
             .filter(|frame| self.frames[*frame].is_some() && !known(frame))
             .collect();
         if work.wanted != wanted {
@@ -249,7 +302,9 @@ impl Preview {
             }
             self.in_texture = Some(self.at);
         }
-        self.texture.as_ref().filter(|_| self.in_texture.is_some())
+        // The name of one photo must not stand below another one.
+        let stale = self.photos && self.in_texture != Some(self.at);
+        self.texture.as_ref().filter(|_| self.in_texture.is_some() && !stale)
     }
 
     /// Draws everything into the rest of `ui`. `place` is the position in the list,
@@ -284,7 +339,7 @@ impl Preview {
                 ui.add(egui::Label::new(RichText::new(text).monospace().size(14.0)).extend());
             });
         } else {
-            let small = if self.is_sequence() { None } else { views::thumbnail(folder, id, thumbs) };
+            let small = if self.is_sequence() || entry.is_dir() { None } else { views::thumbnail(folder, id, thumbs) };
             if let Some(texture) = small {
                 let size = texture.resolution_vec2();
                 let fit = (area.width() / size.x).min(area.height() / size.y);
@@ -294,7 +349,8 @@ impl Preview {
                 let square = Rect::from_center_size(area.center() - vec2(0.0, 20.0), vec2(160.0, 160.0));
                 views::icon(ui, square, folder, id, thumbs, false);
                 let below = square.center_bottom() + vec2(0.0, 26.0);
-                let hint = if entry.is_cloud_only() { "Online only. Enter downloads and opens it." } else { "No preview. Enter opens it." };
+                let online = self.frames.get(self.at).and_then(Option::as_ref).is_some_and(|frame| frame.online);
+                let hint = if online || entry.is_cloud_only() { "Online only. Enter downloads and opens it." } else { "No preview. Enter opens it." };
                 ui.painter().text(below, Align2::CENTER_CENTER, hint, FontId::proportional(14.0), theme::WEAK);
             }
         }
@@ -306,10 +362,15 @@ impl Preview {
         if let Some(Loaded::Picture(_, Some((width, height)))) = self.loaded.get(&self.at) {
             facts.push(format!("{width} × {height}"));
         }
+        // Of the photo itself, if it is one of several.
+        let photo = self.frames.get(self.at).and_then(Option::as_ref).filter(|_| self.photos);
+        let name = photo.and_then(|photo| photo.path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let name = name.unwrap_or_else(|| entry.name.to_string());
         if !entry.is_dir() {
-            facts.push(views::format_size(entry.size));
+            facts.push(views::format_size(photo.map_or(entry.size, |photo| photo.size)));
         }
-        facts.push(format!("{} of {}", views::format_count(place.0), views::format_count(place.1)));
+        let (now, all) = if self.photos { (self.at + 1, self.frames.len()) } else { place };
+        facts.push(format!("{} of {}", views::format_count(now), views::format_count(all)));
         let mut wish = Wish::Nothing;
         if self.is_sequence() {
             self.controls(ui, timeline, fps);
@@ -328,7 +389,26 @@ impl Preview {
         let y = caption.center().y;
         let facts = facts.join("    ");
         let width = ui.painter().text(pos2(right - 8.0, y), Align2::RIGHT_CENTER, facts, FontId::proportional(13.0), theme::WEAK).width();
-        views::text_elided(ui, caption.left() + 16.0, y, right - width - 40.0 - caption.left(), &entry.name, 14.0, theme::TEXT);
+        views::text_elided(ui, caption.left() + 16.0, y, right - width - 40.0 - caption.left(), &name, 14.0, theme::TEXT);
+        // Last, so that they lie on top of everything.
+        let (before, after) = (self.at > 0 || place.0 > 1, self.at + 1 < self.frames.len() || place.0 < place.1);
+        for (there, x, label, glyph, tip, by) in [
+            (before, area.left() + 36.0, "Previous", Glyph::ChevronLeft, "Previous (Left arrow or <)", -1),
+            (after, area.right() - 36.0, "Next", Glyph::ChevronRight, "Next (Right arrow or >)", 1),
+        ] {
+            let button = Rect::from_center_size(pos2(x, area.center().y), vec2(48.0, 48.0));
+            if !there {
+                continue;
+            }
+            let response = ui.interact(button, Id::unique(("preview", label)), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let shade = if response.hovered() { theme::PURPLE } else { Color32::from_black_alpha(140) };
+            ui.painter().circle_filled(button.center(), 24.0, shade);
+            glyphs::paint(ui, button.center(), 26.0, glyph, Color32::WHITE);
+            if response.on_hover_text(tip).clicked() {
+                wish = Wish::Go(by);
+            }
+        }
         wish
     }
 
@@ -390,6 +470,8 @@ pub enum Wish {
     Nothing,
     Close,
     FullScreen,
+    /// To the next (1) or previous (-1) picture.
+    Go(isize),
 }
 
 fn tool(ui: &Ui, rect: Rect, label: &str, glyph: Glyph) -> egui::Response {
@@ -415,7 +497,7 @@ fn runs(count: usize, test: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
 }
 
 /// One place for each frame number.
-fn with_gaps(files: Vec<PathBuf>, first: u32, last: u32, missing: &[(u32, u32)]) -> Vec<Option<PathBuf>> {
+fn with_gaps<T>(files: Vec<T>, first: u32, last: u32, missing: &[(u32, u32)]) -> Vec<Option<T>> {
     let gone: usize = missing.iter().map(|(a, b)| (b - a + 1) as usize).sum();
     if files.len() + gone != (last - first) as usize + 1 {
         // The same number twice, such as 1 and 01.
@@ -433,7 +515,7 @@ fn bytes_of(loaded: &Loaded) -> usize {
     }
 }
 
-fn worker(shared: &Shared, frames: &[Option<PathBuf>], side: u32, ctx: &egui::Context) {
+fn worker(shared: &Shared, frames: &[Option<Frame>], side: u32, measure: bool, ctx: &egui::Context) {
     let _com = Com::new();
     let (work, wake) = &**shared;
     if frames.len() == 1 {
@@ -455,9 +537,9 @@ fn worker(shared: &Shared, frames: &[Option<PathBuf>], side: u32, ctx: &egui::Co
                 work = wake.wait(work).unwrap();
             }
         };
-        let file = frames[frame].as_deref();
+        let file = frames[frame].as_ref().map(|frame| frame.path.as_path());
         // A damaged file must not take the thread down with it.
-        let load = || file.map_or(Loaded::Nothing, |file| load(file, side, frames.len() == 1));
+        let load = || file.map_or(Loaded::Nothing, |file| load(file, side, measure));
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or(Loaded::Nothing);
         let mut work = work.lock().unwrap();
         work.busy.remove(&frame);
@@ -470,11 +552,11 @@ fn worker(shared: &Shared, frames: &[Option<PathBuf>], side: u32, ctx: &egui::Co
     }
 }
 
-fn load(file: &Path, side: u32, alone: bool) -> Loaded {
+fn load(file: &Path, side: u32, measure: bool) -> Loaded {
     let ext = file.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
     if thumbs::is_supported(&ext) {
         if let Some(image) = thumbs::picture(file, side) {
-            let size = if alone { thumbs::dimensions(file) } else { None };
+            let size = if measure { thumbs::dimensions(file) } else { None };
             return Loaded::Picture(Arc::new(image), size);
         }
         return Loaded::Nothing;
