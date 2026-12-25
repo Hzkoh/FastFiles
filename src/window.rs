@@ -7,16 +7,19 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect, PtInRect, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    PtInRect, ScreenToClient,
+};
 use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DELETE, VK_INSERT, VK_MENU, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    FindWindowExW, GetClassNameW, GetClientRect, GetCursorPos, GetWindowPlacement, GetWindowRect, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     WM_CLIPBOARDUPDATE, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -126,15 +129,13 @@ pub fn placement(window: isize) -> Option<Placement> {
 /// the caller.
 pub fn place(window: isize, to: Placement) {
     let window = window as HWND;
-    let Placement { left, top, right, bottom, .. } = to;
+    if to.right - to.left < 200 || to.bottom - to.top < 150 {
+        return;
+    }
+    let Placement { left, top, right, bottom, .. } = within_reach(to, &screens());
     let rect = RECT { left, top, right, bottom };
-    // Enough of the title bar must be on a screen to get hold of it.
-    let handle = RECT { left: left + 40, top, right: right - 40, bottom: top + 40 };
     // SAFETY: plain values and a live window of this thread.
     unsafe {
-        if right - left < 200 || bottom - top < 150 || MonitorFromRect(&handle, MONITOR_DEFAULTTONULL).is_null() {
-            return;
-        }
         let Some(mut place) = placement_of(window) else { return };
         place.rcNormalPosition = rect;
         place.showCmd = SW_HIDE as u32;
@@ -143,6 +144,124 @@ pub fn place(window: isize, to: Placement) {
         SetWindowPlacement(window, &place);
         SetWindowPlacement(window, &place);
     }
+}
+
+/// A screen, without the taskbar.
+#[derive(Clone, Copy, Debug)]
+struct Screen {
+    handle: isize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    dpi: u32,
+}
+
+fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn add(screen: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (mut dpi, mut same) = (96, 96);
+        // SAFETY: live outputs, and `list` is the vector below.
+        unsafe {
+            if GetMonitorInfoW(screen, &mut info) != 0 {
+                GetDpiForMonitor(screen, 0, &mut dpi, &mut same);
+                let RECT { left, top, right, bottom } = info.rcWork;
+                (*(list as *mut Vec<Screen>)).push(Screen { handle: screen as isize, left, top, right, bottom, dpi });
+            }
+        }
+        1
+    }
+    let mut list: Vec<Screen> = Vec::new();
+    // SAFETY: the callback only runs during the call.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(add), &raw mut list as LPARAM) };
+    list
+}
+
+/// Moves a window that is mostly outside of all screens onto the nearest one, for
+/// example if its screen is gone. It keeps its size if that fits.
+fn within_reach(place: Placement, screens: &[Screen]) -> Placement {
+    let shared = |s: &Screen, left: i32, top: i32, right: i32, bottom: i32| {
+        let width = i64::from(s.right.min(right)) - i64::from(s.left.max(left));
+        let height = i64::from(s.bottom.min(bottom)) - i64::from(s.top.max(top));
+        width.max(0) * height.max(0)
+    };
+    let Placement { left, top, right, bottom, .. } = place;
+    let (width, height) = (right - left, bottom - top);
+    let seen: i64 = screens.iter().map(|s| shared(s, left, top, right, bottom)).sum();
+    // Enough of the title bar must be on a screen to get hold of it.
+    let handle = screens.iter().any(|s| shared(s, left + 40, top, right - 40, top + 40) > 0);
+    if handle && seen * 2 >= i64::from(width) * i64::from(height) {
+        return place;
+    }
+    let far = |s: &Screen| {
+        let outside = |low: i32, high: i32, from: i32, to: i32| i64::from((from - high).max(low - to).max(0));
+        let (x, y) = (outside(left, right, s.left, s.right), outside(top, bottom, s.top, s.bottom));
+        (x * x + y * y, -shared(s, left, top, right, bottom))
+    };
+    let Some(near) = screens.iter().min_by_key(|s| far(s)) else { return place };
+    let (width, height) = (width.min(near.right - near.left), height.min(near.bottom - near.top));
+    let left = left.clamp(near.left, near.right - width);
+    let top = top.clamp(near.top, near.bottom - height);
+    Placement { left, top, right: left + width, bottom: top + height, ..place }
+}
+
+/// A good place for another window: the same one on the next screen, or a bit
+/// further down if there is only one.
+pub fn beside(window: isize) -> Option<Placement> {
+    // SAFETY: a closed window only gives the nearest screen of nothing.
+    let screen = unsafe { MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONEAREST) } as isize;
+    let screens = screens();
+    let here = screens.iter().position(|s| s.handle == screen)?;
+    Some(next_to(placement(window)?, &screens, here))
+}
+
+fn next_to(place: Placement, screens: &[Screen], here: usize) -> Placement {
+    let (from, to) = (screens[here], screens[(here + 1) % screens.len()]);
+    let scale = |pixels: i32| (i64::from(pixels) * i64::from(to.dpi) / i64::from(from.dpi)) as i32;
+    let width = scale(place.right - place.left).min(to.right - to.left);
+    let height = scale(place.bottom - place.top).min(to.bottom - to.top);
+    const STEP: i32 = 32;
+    let step = if screens.len() == 1 { STEP } else { 0 };
+    let left = (to.left + scale(place.left - from.left) + step).clamp(to.left, to.right - width);
+    let top = (to.top + scale(place.top - from.top) + step).clamp(to.top, to.bottom - height);
+    let moved = Placement { left, top, right: left + width, bottom: top + height, ..place };
+    if moved == place {
+        // In the last corner already.
+        return Placement { left: to.left, top: to.top, right: to.left + width, bottom: to.top + height, ..place };
+    }
+    moved
+}
+
+/// Where a new window can go, if another one of FastFiles is exactly at `wanted`.
+pub fn uncovered(window: isize, wanted: Placement) -> Placement {
+    let mut class = [0u16; 128];
+    let title: Vec<u16> = "FastFiles\0".encode_utf16().collect();
+    let mut result = wanted;
+    // Once for each window that can be in the way.
+    for _ in 0..8 {
+        let mut other = std::ptr::null_mut();
+        let mut covered = None;
+        // SAFETY: zero-terminated strings, and only queries.
+        unsafe {
+            GetClassNameW(window as HWND, class.as_mut_ptr(), class.len() as i32 - 1);
+            loop {
+                other = FindWindowExW(std::ptr::null_mut(), other, class.as_ptr(), title.as_ptr());
+                if other.is_null() {
+                    break;
+                }
+                let theirs = placement(other as isize).filter(|_| other != window as HWND && IsWindowVisible(other) != 0);
+                if theirs == Some(result) {
+                    covered = Some(other as isize);
+                    break;
+                }
+            }
+        }
+        match covered.and_then(beside) {
+            Some(free) => result = free,
+            None => return result,
+        }
+    }
+    result
 }
 
 type Handler = Box<dyn Fn(Shortcut) + Send + Sync>;
@@ -306,6 +425,50 @@ unsafe extern "system" fn procedure(
 mod tests {
     use super::*;
     use eframe::egui::{Rect, pos2};
+
+    #[test]
+    fn screens_that_are_gone() {
+        let screen = |left, top, right, bottom| Screen { handle: 0, left, top, right, bottom, dpi: 96 };
+        let place = |left, top, right, bottom| Placement { left, top, right, bottom, maximized: true };
+        let two = [screen(0, 0, 2560, 1400), screen(-1920, 0, 0, 1040)];
+        for fine in [
+            place(100, 100, 1300, 900),
+            place(-1800, 50, -600, 750),
+            // On both screens, with the frame a bit outside, and partly outside.
+            place(-600, 100, 600, 800),
+            place(-8, 0, 1288, 1408),
+            place(1900, 900, 3000, 1500),
+        ] {
+            assert_eq!(within_reach(fine, &two), fine);
+        }
+        assert_eq!(within_reach(place(4000, 3000, 5200, 3700), &two), place(1360, 700, 2560, 1400));
+        assert_eq!(within_reach(place(-1800, 50, -600, 750), &two[..1]), place(0, 50, 1200, 750));
+        assert_eq!(within_reach(place(2000, 1300, 3200, 2000), &two), place(1360, 700, 2560, 1400));
+        assert_eq!(within_reach(place(100, -900, 1300, -200), &two), place(100, 0, 1300, 700));
+        // Larger than what is left.
+        assert_eq!(within_reach(place(3000, 0, 6800, 2100), &two), place(0, 0, 2560, 1400));
+        assert_eq!(within_reach(place(1, 2, 300, 400), &[]), place(1, 2, 300, 400));
+    }
+
+    #[test]
+    fn next_window() {
+        let screen = |left, top, right, bottom, dpi| Screen { handle: 0, left, top, right, bottom, dpi };
+        let place = |left, top, right, bottom| Placement { left, top, right, bottom, maximized: false };
+        let main = screen(0, 0, 2560, 1400, 96);
+        let two = [main, screen(-1920, 0, 0, 1040, 96)];
+        let window = place(100, 100, 1300, 900);
+        let other = next_to(window, &two, 0);
+        assert_eq!(other, place(-1820, 100, -620, 900));
+        assert_eq!(next_to(other, &two, 1), window);
+        // Larger than the other screen, and at its edge.
+        assert_eq!(next_to(place(500, 300, 2560, 1400), &two, 0), place(-1920, 0, 0, 1040));
+        // Another scale keeps the size that is seen.
+        let sharp = [main, screen(2560, 0, 6400, 2100, 192)];
+        assert_eq!(next_to(window, &sharp, 0), place(2760, 200, 5160, 1800));
+        // One screen only.
+        assert_eq!(next_to(window, &[main], 0), place(132, 132, 1332, 932));
+        assert_eq!(next_to(place(1360, 600, 2560, 1400), &[main], 0), place(0, 0, 1200, 800));
+    }
 
     #[test]
     fn title_bar_parts() {

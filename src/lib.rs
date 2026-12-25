@@ -20,6 +20,7 @@ mod toolbar;
 pub mod network;
 pub mod pages;
 pub mod places;
+mod preview;
 pub mod search;
 pub mod sequence;
 pub mod settings;

@@ -10,20 +10,18 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
 use crate::exif::finish;
-use crate::{thumbs, winfs};
-
-/// Rows and columns are skipped down to about this size, twice that of a
-/// thumbnail, so that shrinking the rest still smooths it.
-const ENOUGH: u32 = 2 * thumbs::MAX_SIDE;
+use crate::winfs;
 
 /// Which rows or columns to take.
 fn samples(length: u32, step: u32) -> impl Iterator<Item = u32> + Clone {
     (0..length / step).map(move |i| i * step + step / 2)
 }
 
-fn step_for(width: u32, height: u32) -> u32 {
+/// Rows and columns are skipped down to about `enough`. That is twice the wanted
+/// size, so that shrinking the rest still smooths it.
+fn step_for(width: u32, height: u32, enough: u32) -> u32 {
     let short = width.min(height).max(1);
-    (width.max(height) / ENOUGH).clamp(1, short)
+    (width.max(height) / enough).clamp(1, short)
 }
 
 fn bytes(from: &mut impl Read, count: usize) -> Option<Vec<u8>> {
@@ -46,13 +44,13 @@ fn length(from: &mut impl Read, large: bool) -> Option<u64> {
     Some(high | u64::from(be32(from)?))
 }
 
-pub fn photoshop(path: &Path) -> Option<ColorImage> {
+pub fn photoshop(path: &Path, side: u32) -> Option<ColorImage> {
     let mut file = BufReader::new(File::open(winfs::long_path(path)).ok()?);
-    let picture = read_photoshop(&mut file)?;
-    Some(finish(picture, Orientation::NoTransforms))
+    let picture = read_photoshop(&mut file, 2 * side)?;
+    Some(finish(picture, Orientation::NoTransforms, side))
 }
 
-fn read_photoshop(from: &mut (impl Read + Seek)) -> Option<DynamicImage> {
+fn read_photoshop(from: &mut (impl Read + Seek), enough: u32) -> Option<DynamicImage> {
     let head = bytes(from, 26)?;
     let word = |at: usize| u16::from_be_bytes([head[at], head[at + 1]]);
     let long = |at: usize| u32::from(word(at)) << 16 | u32::from(word(at + 2));
@@ -107,7 +105,7 @@ fn read_photoshop(from: &mut (impl Read + Seek)) -> Option<DynamicImage> {
     from.seek(SeekFrom::Start(start.checked_add(layers)?)).ok()?;
 
     let picture = Composite { channels, width, height, depth, mode, large, palette, see_through };
-    let picture = if has_picture { picture.read(from) } else { None };
+    let picture = if has_picture { picture.read(from, enough) } else { None };
     picture.or_else(|| image::load_from_memory_with_format(&small?, ImageFormat::Jpeg).ok())
 }
 
@@ -124,7 +122,7 @@ struct Composite {
 }
 
 impl Composite {
-    fn read(&self, from: &mut (impl Read + Seek)) -> Option<DynamicImage> {
+    fn read(&self, from: &mut (impl Read + Seek), enough: u32) -> Option<DynamicImage> {
         const LARGEST: u32 = 300_000;
         let &Self { channels, width, height, depth, mode, .. } = self;
         let colours = match mode {
@@ -150,7 +148,7 @@ impl Composite {
             _ => return None,
         };
 
-        let step = step_for(width, height);
+        let step = step_for(width, height, enough);
         let columns = samples(width, step);
         let rows = samples(height, step);
         let (out_width, out_height) = (width / step, height / step);
@@ -239,13 +237,13 @@ fn unpack(packed: &[u8], length: usize) -> Vec<u8> {
 }
 
 /// DPX, the format of film scanners and of many render programs.
-pub fn dpx(path: &Path) -> Option<ColorImage> {
+pub fn dpx(path: &Path, side: u32) -> Option<ColorImage> {
     let mut file = BufReader::new(File::open(winfs::long_path(path)).ok()?);
-    let (picture, turn) = read_dpx(&mut file)?;
-    Some(finish(picture, turn))
+    let (picture, turn) = read_dpx(&mut file, 2 * side)?;
+    Some(finish(picture, turn, side))
 }
 
-fn read_dpx(from: &mut (impl Read + Seek)) -> Option<(DynamicImage, Orientation)> {
+fn read_dpx(from: &mut (impl Read + Seek), enough: u32) -> Option<(DynamicImage, Orientation)> {
     let head = bytes(from, 2048)?;
     let little = match &head[..4] {
         b"SDPX" => false,
@@ -318,7 +316,7 @@ fn read_dpx(from: &mut (impl Read + Seek)) -> Option<(DynamicImage, Orientation)
         _ => (value * 255.0).round() as u8,
     };
 
-    let step = step_for(width, height);
+    let step = step_for(width, height, enough);
     let mut image = RgbaImage::new(width / step, height / step);
     for (out, y) in samples(height, step).enumerate() {
         from.seek(SeekFrom::Start(start + u64::from(y) * row_bytes)).ok()?;
@@ -436,7 +434,7 @@ mod tests {
         let rgb = [0, 1, 2].map(|c| move |x| colour(x, width)[c]);
         let planes: [&dyn Fn(u32) -> u8; 3] = [&rgb[0], &rgb[1], &rgb[2]];
         let basic = || Psd { large: false, depth: 8, mode: 3, packed: true, layers: 1, blocks: Vec::new() };
-        let read = |bytes: &[u8]| read_photoshop(&mut Cursor::new(bytes));
+        let read = |bytes: &[u8]| read_photoshop(&mut Cursor::new(bytes), 512);
         for (name, kind) in [
             ("packed", basic()),
             ("plain", Psd { packed: false, ..basic() }),
@@ -541,21 +539,21 @@ mod tests {
         ] {
             let name = format!("little {little}, {depth} bits, packing {packing}, kind {kind}, transfer {transfer}");
             let bytes = make(little, depth, packing, kind, transfer);
-            let (image, _) = read_dpx(&mut Cursor::new(&bytes)).unwrap_or_else(|| panic!("{name}"));
+            let (image, _) = read_dpx(&mut Cursor::new(&bytes), 512).unwrap_or_else(|| panic!("{name}"));
             assert_eq!((image.width(), image.height()), (550, 300), "{name}");
             check(&name, &image);
             for cut in [0, 100, 2047, 2048, bytes.len() - 1] {
-                read_dpx(&mut Cursor::new(&bytes[..cut]));
+                read_dpx(&mut Cursor::new(&bytes[..cut]), 512);
             }
         }
         // Upside down, and the numbers of a damaged file.
         let mut turned = make(false, 8, 0, 50, 0);
         turned[769] = 2;
-        assert_eq!(read_dpx(&mut Cursor::new(&turned)).unwrap().1, Orientation::FlipVertical);
+        assert_eq!(read_dpx(&mut Cursor::new(&turned), 512).unwrap().1, Orientation::FlipVertical);
         for at in 768..820 {
             let mut broken = make(false, 10, 1, 50, 0);
             broken[at] ^= 0xFF;
-            read_dpx(&mut Cursor::new(&broken));
+            read_dpx(&mut Cursor::new(&broken), 512);
         }
     }
 }

@@ -7,6 +7,7 @@ use eframe::egui;
 use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration};
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use fastfiles::app::{FastFiles, Options};
+use fastfiles::window::Placement;
 use fastfiles::{fileops, gallery, gui_bench::GuiBench, settings, theme, window, winfs};
 
 struct App {
@@ -31,7 +32,7 @@ impl eframe::App for App {
 
     /// Solid. The default of eframe is slightly transparent.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BACKGROUND.to_normalized_gamma_f32()
+        theme::colors().background.to_normalized_gamma_f32()
     }
 }
 
@@ -95,6 +96,11 @@ fn main() -> eframe::Result {
         settings_file = Some(PathBuf::from(&args[1]));
         args.drain(..2);
     }
+    let mut at: Option<Placement> = None;
+    if args.first().is_some_and(|a| a == "--window") && args.len() > 1 {
+        at = serde_json::from_str(&args[1]).ok();
+        args.drain(..2);
+    }
     let paths: Vec<PathBuf> = args.iter().filter_map(|a| winfs::parse_typed_path(a)).collect();
 
     let run = |renderer: eframe::Renderer| {
@@ -116,6 +122,7 @@ fn main() -> eframe::Result {
                 live_places: true,
                 window,
                 restore: true,
+                at,
                 read_only: bench.is_some(),
             };
             if let Some(file) = &options.settings_file {

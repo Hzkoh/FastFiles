@@ -16,6 +16,8 @@ A fast file explorer for Windows, written in Rust with [egui](https://github.com
 - Real app icons, thumbnails for images and videos, and previews of `.blend`, Photoshop (PSD),
   DPX and camera RAW files
 - **Image sequences:** `frame_0001-0291.png` is shown as one item, with a list of missing frames
+- **Quick preview:** press Space to see a photo, a video's picture or a text file large.
+  Sequences play, with a timeline that shows the missing frames.
 - Filter while typing, sorting, and groups by date or month
 - Search in all subfolders, with results while it runs and a Stop button
 - Copy, move, rename and delete through Windows itself, with the Recycle Bin and undo (Ctrl+Z)
@@ -23,7 +25,8 @@ A fast file explorer for Windows, written in Rust with [egui](https://github.com
 - A sidebar with your pinned folders, cloud folders, drives, network and WSL
 - A Gallery with all your photos and videos by month, using the date they were taken
 - Opens the way you left it: window, tabs, view and sorting
-- Dark theme
+- Several windows (Ctrl+N). With two screens, the new one opens on the other screen.
+- Dark theme, and a real black one for OLED screens (View > Black background)
 
 | List with date groups | Right-click menu | This PC |
 | --- | --- | --- |
@@ -56,7 +59,10 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
 | Enter in the search box | Search in all subfolders |
 | Enter, double-click | Open the folder, or the file in its default program |
 | Alt+Left / Right / Up | Back / forward / parent folder (Backspace also goes back) |
+| Space | Preview. Arrow keys show the next file, F11 fills the screen, Space or Esc closes |
+| P / , / . in the preview | Play or pause a sequence / one frame back / one frame forward |
 | Ctrl+L | Type a path |
+| Ctrl+N | New window |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New / close / next tab |
 | F5 | Refresh |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy, cut and paste files, also to and from Windows Explorer |
@@ -84,9 +90,12 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
   The Gallery uses the date they were last changed instead. The same goes for photos that do
   not say when they were taken.
 - Search looks at file names, not inside files.
+- The preview shows one picture of a video, and does not play it.
+- Changes such as a new pin show up in other open windows once you switch to them.
 - Camera RAW previews were only tested with real files from Canon (CR3). Other cameras and DPX
   were only tested with small files made for the test.
-- Not tested yet: a real USB stick, deleting on a real NAS, and Windows 10.
+- Not tested yet: a real USB stick, deleting on a real NAS, two screens with different
+  scaling, and Windows 10.
 
 ## Speed
 
@@ -95,13 +104,16 @@ RX 9070 XT, Windows 11 and a 240 Hz screen:
 
 | Folder with 50,000 files | Typical | Worst |
 | --- | --- | --- |
-| Click to files on screen (15 times) | 37 ms | 42 ms |
-| Time between frames while loading | 4.1 ms | 5.7 ms |
-| Time between frames, scrolling the grid with thumbnails | 4.2 ms | 10.5 ms |
-| Filter keystroke to result | 8.2 ms | 8.5 ms |
+| Click to files on screen (15 times) | 29 ms | 33 ms |
+| Time between frames while loading | 4.2 ms | 5.1 ms |
+| Time between frames, scrolling the grid with thumbnails | 4.2 ms | 5.3 ms |
+| Filter keystroke to result | 8.3 ms | 8.5 ms |
 
-Opening the folder took between 29 and 38 ms on different runs, depending on what else the PC was
-doing. Memory: 119 MB with an empty window, 206 MB at the highest point of this test.
+Earlier runs took up to 38 ms, depending on what else the PC was doing. Memory: 121 MB with
+an empty window, 211 MB at the highest point of this test.
+
+The preview played PNG sequences in 1920 × 1080 and in 3840 × 2160 at a steady 24 pictures per
+second. While it is open it uses up to about 500 MB more memory.
 
 Windows already had the folder in memory, so the first time after a restart is slower. How
 much slower was not measured. To repeat the test:

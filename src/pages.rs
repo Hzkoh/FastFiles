@@ -142,8 +142,8 @@ impl Card<'_> {
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, self.selected, self.title)
         });
-        let fill = if response.hovered() { theme::HOVER } else { theme::PANEL };
-        let line = if self.selected { theme::PURPLE } else { theme::LINE };
+        let fill = if response.hovered() { theme::colors().hover } else { theme::colors().panel };
+        let line = if self.selected { theme::PURPLE } else { theme::colors().line };
         ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, line), StrokeKind::Inside);
 
         let icon = Rect::from_center_size(
@@ -160,7 +160,7 @@ impl Card<'_> {
         let cut = views::text_elided(ui, left, y + lines[0], width, self.title, 14.0, color);
         if let Some(space) = self.space {
             let bar = Rect::from_min_size(pos2(left, y + lines[1] - 4.0), vec2(width, 8.0));
-            ui.painter().rect_filled(bar, 4.0, theme::FIELD);
+            ui.painter().rect_filled(bar, 4.0, theme::colors().field);
             let mut used = bar;
             used.set_width((bar.width() * space.used_share()).max(4.0));
             let color = if space.is_low() { theme::RED } else { theme::PURPLE };
@@ -380,7 +380,7 @@ pub fn network(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Network").size(20.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = egui::Button::new("Refresh").fill(theme::HOVER);
+                let button = egui::Button::new("Refresh").fill(theme::colors().hover);
                 let button = ui.add_enabled(!network.searching(), button);
                 if button.on_disabled_hover_text("Windows is still searching").clicked() {
                     actions.push(Action::Refresh);

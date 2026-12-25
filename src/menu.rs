@@ -186,7 +186,7 @@ fn line(ui: &mut Ui, label: &str, keys: &str, enabled: bool, on: Option<bool>) -
 pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(WIDTH), 9.0), Sense::hover());
     let y = rect.center().y.round() + 0.5;
-    ui.painter().hline(rect.x_range().shrink(6.0), y, Stroke::new(1.0, theme::EDGE));
+    ui.painter().hline(rect.x_range().shrink(6.0), y, Stroke::new(1.0, theme::colors().edge));
 }
 
 pub fn caption(ui: &mut Ui, text: &str) {
@@ -244,9 +244,15 @@ pub fn for_items(ui: &mut Ui, tab: &Tab, id: ItemId, around: Around, actions: &m
     if item(ui, Some(Glyph::Open), "Open", "Enter", true).clicked() {
         actions.push(Action::Open(id));
     }
+    if item(ui, Some(Glyph::View), "Preview", "Space", true).clicked() {
+        actions.push(Action::Preview);
+    }
     command(ui, Command::OpenWith, can, actions);
     if item(ui, Some(Glyph::NewTab), "Open in new tab", "", is_dir).clicked() {
         actions.push(Action::NewTab(tab.folder.open_path(id)));
+    }
+    if item(ui, Some(Glyph::NewWindow), "Open in new window", "", is_dir).clicked() {
+        actions.push(Action::NewWindow(tab.folder.open_path(id)));
     }
     let path = tab.folder.open_path(id);
     if tab.folder.is_collection() && item(ui, Some(Glyph::Up), "Open file location", "", true).clicked() {
@@ -310,6 +316,9 @@ pub fn for_place(ui: &mut Ui, path: &Path, pinned: bool, actions: &mut Vec<Actio
     }
     if item(ui, Some(Glyph::NewTab), "Open in new tab", "", true).clicked() {
         actions.push(Action::NewTab(path.into()));
+    }
+    if item(ui, Some(Glyph::NewWindow), "Open in new window", "", true).clicked() {
+        actions.push(Action::NewWindow(path.into()));
     }
     if crate::pages::Page::of(path).is_some() {
         return;

@@ -64,7 +64,7 @@ impl<'a> Tool<'a> {
             (true, _, false) => theme::PURPLE,
             (true, _, true) => theme::PURPLE_HOVER,
             (_, true, _) => theme::SELECTED,
-            (_, _, true) => theme::RAISED,
+            (_, _, true) => theme::colors().raised,
             _ => Color32::TRANSPARENT,
         };
         ui.painter().rect_filled(rect, 8.0, fill);
@@ -99,7 +99,7 @@ enum Slot {
 }
 
 fn vertical_line(ui: &Ui, x: f32, y: f32) {
-    ui.painter().vline(x, y - 11.0..=y + 11.0, Stroke::new(1.0, theme::EDGE));
+    ui.painter().vline(x, y - 11.0..=y + 11.0, Stroke::new(1.0, theme::colors().edge));
 }
 
 impl FastFiles {
@@ -119,7 +119,7 @@ impl FastFiles {
         let response = ui.interact(plus, Id::unique("new tab"), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New tab"));
         if response.hovered() {
-            ui.painter().rect_filled(plus, 6.0, theme::RAISED);
+            ui.painter().rect_filled(plus, 6.0, theme::colors().raised);
         }
         glyphs::paint(ui, plus.center(), 16.0, Glyph::NewTab, glyphs::tint(true, response.hovered()));
         if response.on_hover_text("New tab (Ctrl+T)").clicked() {
@@ -143,7 +143,7 @@ impl FastFiles {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
             let hovered = response.hovered() || (i == 1 && window::over_maximize());
             if hovered {
-                let fill = if i == 2 { theme::CLOSE } else { theme::RAISED };
+                let fill = if i == 2 { theme::CLOSE } else { theme::colors().raised };
                 ui.painter().rect_filled(rect, 0.0, fill);
             }
             let line = Stroke::new(1.2, if hovered { Color32::WHITE } else { theme::ICON });
@@ -230,8 +230,8 @@ impl FastFiles {
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, &title));
             let over = ui.rect_contains_pointer(rect);
             let fill = match (active, over) {
-                (true, _) => theme::PANEL,
-                (_, true) => theme::TAB_HOVER,
+                (true, _) => theme::colors().tab,
+                (_, true) => theme::colors().tab_hover,
                 _ => Color32::TRANSPARENT,
             };
             let round = CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
@@ -254,7 +254,7 @@ impl FastFiles {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {title}"))
                 });
                 if close.hovered() {
-                    ui.painter().rect_filled(area, 5.0, theme::EDGE);
+                    ui.painter().rect_filled(area, 5.0, theme::colors().edge);
                 }
                 glyphs::paint(ui, area.center(), 13.0, Glyph::CloseTab, glyphs::tint(true, close.hovered()));
                 if close.on_hover_text("Close tab (Ctrl+W)").clicked() {
@@ -437,7 +437,7 @@ impl FastFiles {
                     let sense = if first.is_some() { Sense::click() } else { Sense::hover() };
                     let (area, response) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
                     if first.is_some() && response.hovered() {
-                        ui.painter().rect_filled(area, 6.0, theme::RAISED);
+                        ui.painter().rect_filled(area, 6.0, theme::colors().raised);
                     }
                     icons::paint(ui, Rect::from_center_size(area.center(), vec2(19.0, 19.0)), icon, 1.0);
                     if let Some(first) = first {
@@ -731,6 +731,11 @@ impl FastFiles {
             icons::set_yellow_folders(ui.ctx(), settings.yellow_folders);
             save = true;
         }
+        if menu::check(ui, "Black background (OLED)", settings.black).clicked() {
+            settings.black = !settings.black;
+            theme::set_black(ui.ctx(), settings.black);
+            save = true;
+        }
         menu::divider(ui);
         for (label, app_icons) in [("App icons", true), ("FastFiles icons", false)] {
             if menu::check(ui, label, settings.app_icons == app_icons).clicked() {
@@ -770,6 +775,6 @@ impl FastFiles {
 
 /// The box of the address and of the search.
 fn field(ui: &Ui, rect: Rect, focused: bool) {
-    let line = if focused { theme::OUTLINE } else { theme::RAISED };
-    ui.painter().rect(rect, 8.0, theme::FIELD, Stroke::new(1.0, line), StrokeKind::Inside);
+    let line = if focused { theme::OUTLINE } else { theme::colors().raised };
+    ui.painter().rect(rect, 8.0, theme::colors().field, Stroke::new(1.0, line), StrokeKind::Inside);
 }

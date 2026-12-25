@@ -70,6 +70,7 @@ impl Ui {
             live_places: false,
             window: 0,
             restore: false,
+            at: None,
             read_only: false,
         };
         Self::with(options)
@@ -1112,6 +1113,7 @@ fn the_last_session_comes_back() {
             live_places: false,
             window: 0,
             restore: true,
+            at: None,
             read_only: false,
         })
     };
@@ -1368,4 +1370,119 @@ fn icons_of_programs() {
     let ui = Ui::new(&dir.0);
     assert!(!ui.app.thumbs.app_icons);
     assert!(!ui.app.thumbs.has(|key| matches!(key, Load::Icon(..))));
+}
+
+impl Ui {
+    /// Frame on screen in the preview, frame in the texture, and the text.
+    fn previewed(&self) -> (usize, Option<usize>, Option<String>) {
+        let (at, drawn, text) = self.app.preview.as_ref().expect("no preview").state();
+        (at, drawn, text.map(String::from))
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.nodes.iter().any(|(label, _)| label == text)
+    }
+}
+
+#[test]
+fn preview_with_space() {
+    let dir = TempDir::new("preview");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("blue.txt", 1);
+    ui.key(Modifiers::NONE, Key::Space);
+    ui.wait_for(|app| app.preview.as_ref().unwrap().state().2.is_some());
+    assert_eq!(ui.previewed().2.as_deref(), Some("blue.txt"));
+    // Nothing of the window behind can be used.
+    assert!(!ui.has("Address bar") && !ui.has("Play"));
+    ui.type_text("x");
+    assert_eq!(ui.app.tab().params.filter, "");
+
+    // The arrow keys go on to the sequence, which plays.
+    ui.key(Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(ui.selected().as_deref(), Some("frame_0001-0005.png"));
+    assert!(ui.app.preview.as_ref().unwrap().playing);
+    ui.wait_for(|app| app.preview.as_ref().unwrap().state().0 == 2);
+    ui.click("Pause", 1);
+    assert!(!ui.app.preview.as_ref().unwrap().playing);
+    // Every frame can be looked at. The fourth is missing and keeps the third.
+    let at = ui.previewed().0 as isize;
+    ui.app.preview.as_mut().unwrap().step(-at);
+    for (at, drawn) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 4)] {
+        ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(drawn));
+        assert_eq!(ui.previewed().0, at);
+        ui.key(Modifiers::NONE, Key::Period);
+    }
+    assert_eq!(ui.previewed().0, 0);
+    let bar = ui.nodes.iter().find(|(label, _)| label == "Timeline").unwrap().1;
+    ui.click_at(bar.right_center() - vec2(10.0, 0.0), 1);
+    assert_eq!(ui.previewed().0, 4);
+    ui.click("24 fps", 1);
+    assert_eq!(ui.app.settings.data.fps, 25);
+
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(ui.app.preview.is_none() && ui.has("Address bar"));
+    ui.key(Modifiers::NONE, Key::Space);
+    ui.key(Modifiers::NONE, Key::Space);
+    assert!(ui.app.preview.is_none());
+    // In the search box, Space is a letter.
+    ui.type_text("red");
+    ui.key(Modifiers::NONE, Key::Space);
+    assert!(ui.app.preview.is_none());
+}
+
+#[test]
+fn preview_enter_opens() {
+    let dir = TempDir::new("preview-open");
+    let mut ui = Ui::new(&dir.0);
+    // Without a selection it starts with the first item.
+    ui.key(Modifiers::NONE, Key::Space);
+    assert_eq!(ui.selected().as_deref(), Some("alpha"));
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.preview.is_none());
+    assert_eq!(ui.path(), dir.0.join("alpha"));
+    // An empty folder has nothing to show.
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(ui.path(), dir.0.join("alpha").join("inner"));
+    ui.key(Modifiers::NONE, Key::Space);
+    assert!(ui.app.preview.is_none());
+}
+
+#[test]
+fn preview_of_damaged_and_changed_files() {
+    let dir = TempDir::new("preview-bad");
+    std::fs::write(dir.0.join("bad.png"), b"\x89PNG\r\n\x1a\nnot really").unwrap();
+    let mut ui = Ui::new(&dir.0);
+    ui.click("bad.png", 1);
+    ui.key(Modifiers::NONE, Key::Space);
+    for _ in 0..100 {
+        ui.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(ui.previewed(), (0, None, None));
+    // It is loaded again once it was saved properly.
+    image::RgbImage::from_pixel(30, 20, image::Rgb([200, 90, 20])).save(dir.0.join("bad.png")).unwrap();
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.key(Modifiers::NONE, Key::F5);
+    ui.key(Modifiers::NONE, Key::Space);
+    ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(0));
+    // The file is deleted while it is shown.
+    std::fs::remove_file(dir.0.join("bad.png")).unwrap();
+    ui.app.env.send(Msg::Changed(dir.0.clone()));
+    ui.settle();
+    ui.frame(vec![]);
+}
+
+#[test]
+fn black_background_and_new_window() {
+    let dir = TempDir::new("black");
+    let mut ui = Ui::new(&dir.0);
+    ui.click("View", 1);
+    ui.click("Black background (OLED)", 1);
+    assert!(ui.app.settings.data.black);
+    ui.key(Modifiers::NONE, Key::Escape);
+    // Tests do not start programs.
+    ui.key(Modifiers::CTRL, Key::N);
+    ui.key(Modifiers::CTRL | Modifiers::SHIFT, Key::N);
+    assert_eq!(ui.app.new_windows, std::slice::from_ref(&dir.0));
 }

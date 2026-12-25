@@ -320,8 +320,8 @@ fn worker(shared: &Shared, tx: &Sender<(Key, Option<ColorImage>)>, ctx: &egui::C
 
 fn load(key: &Key) -> Option<ColorImage> {
     match key {
-        Key::Picture(path, _) => thumbnail(path),
-        Key::Inside(folder, _) => photos_in(folder).iter().find_map(|photo| decode(photo)),
+        Key::Picture(path, _) => picture(path, MAX_SIDE),
+        Key::Inside(folder, _) => photos_in(folder).iter().find_map(|photo| decode(photo, MAX_SIDE)),
         Key::Icon(of, pixels) => icon(of, *pixels as i32),
     }
 }
@@ -329,19 +329,21 @@ fn load(key: &Key) -> Option<ColorImage> {
 /// For measuring with real files from outside.
 #[doc(hidden)]
 pub fn preview_for_test(path: &Path) -> Option<ColorImage> {
-    thumbnail(path)
+    picture(path, MAX_SIDE)
 }
 
-fn thumbnail(path: &Path) -> Option<ColorImage> {
+/// What the file looks like, at most `side` pixels wide and high. Needs COM on the
+/// current thread.
+pub fn picture(path: &Path, side: u32) -> Option<ColorImage> {
     let ext = path.extension()?.to_string_lossy().to_lowercase();
     match ext.as_str() {
         "blend" => blend::preview(path),
-        ext if can_decode(ext) => decode(path),
-        "dpx" => artwork::dpx(path),
+        ext if can_decode(ext) => decode(path, side),
+        "dpx" => artwork::dpx(path, side),
         // Windows can only read these if a program for them is installed.
-        "psd" | "psb" => artwork::photoshop(path).or_else(|| from_windows(path)),
-        ext if exif::is_raw(ext) => exif::preview(path).or_else(|| from_windows(path)),
-        _ => from_windows(path),
+        "psd" | "psb" => artwork::photoshop(path, side).or_else(|| from_windows(path, side)),
+        ext if exif::is_raw(ext) => exif::preview(path, side).or_else(|| from_windows(path, side)),
+        _ => from_windows(path, side),
     }
 }
 
@@ -427,8 +429,8 @@ fn read_bitmap(bitmap: HBITMAP) -> Option<Pixels> {
 }
 
 /// The thumbnail that File Explorer shows. Needs COM on the current thread.
-fn from_windows(path: &Path) -> Option<ColorImage> {
-    let size = SIZE { cx: MAX_SIDE as i32, cy: MAX_SIDE as i32 };
+fn from_windows(path: &Path, side: u32) -> Option<ColorImage> {
+    let size = SIZE { cx: side as i32, cy: side as i32 };
     // SAFETY: COM calls on live objects.
     let bitmap = unsafe {
         let item: IShellItemImageFactory =
@@ -512,10 +514,15 @@ fn is_framed(image: &Pixels) -> bool {
     ring(0) > 0.8 && ring(between) == 0.0
 }
 
+/// Width and height, without decoding the image.
+pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    let reader = ImageReader::open(winfs::long_path(path)).ok()?.with_guessed_format().ok()?;
+    reader.into_dimensions().ok()
+}
+
 /// Width times height, without decoding the image.
 pub fn pixel_count(path: &Path) -> Option<u64> {
-    let reader = ImageReader::open(winfs::long_path(path)).ok()?.with_guessed_format().ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
+    let (width, height) = dimensions(path)?;
     Some(width as u64 * height as u64)
 }
 
@@ -549,8 +556,8 @@ pub fn read_image(path: &Path, max_side: Option<u32>) -> Option<DynamicImage> {
     Some(image)
 }
 
-fn decode(path: &Path) -> Option<ColorImage> {
-    let rgba = read_image(path, Some(MAX_SIDE))?.into_rgba8();
+fn decode(path: &Path, side: u32) -> Option<ColorImage> {
+    let rgba = read_image(path, Some(side))?.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
@@ -567,18 +574,18 @@ mod tests {
         image::RgbImage::from_pixel(1000, 500, image::Rgb([200, 10, 10])).save(&good).unwrap();
         let bad = dir.join("bad.png");
         std::fs::write(&bad, b"\x89PNG\r\n\x1a\nnot really").unwrap();
-        assert_eq!(decode(&good).unwrap().resolution(), [256, 128]);
-        assert!(decode(&bad).is_none());
-        assert!(decode(&dir.join("gone.png")).is_none());
+        assert_eq!(decode(&good, MAX_SIDE).unwrap().resolution(), [256, 128]);
+        assert!(decode(&bad, MAX_SIDE).is_none());
+        assert!(decode(&dir.join("gone.png"), MAX_SIDE).is_none());
 
         // Windows can read a PNG too, which tests the other way without a video.
         let _com = Com::new();
-        let image = from_windows(&good).unwrap();
+        let image = from_windows(&good, MAX_SIDE).unwrap();
         assert_eq!(image.width(), 2 * image.height());
         let middle = image.pixels()[image.pixels().len() / 2 + image.width() / 2];
         assert!(middle.r() > 180 && middle.b() < 40 && middle.a() == 255, "{middle:?}");
         std::fs::write(dir.join("bad.mp4"), b"no video").unwrap();
-        assert!(from_windows(&dir.join("bad.mp4")).is_none());
+        assert!(from_windows(&dir.join("bad.mp4"), MAX_SIDE).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

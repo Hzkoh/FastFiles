@@ -755,7 +755,7 @@ fn draw_header(ui: &egui::Ui, rect: Rect, row: &Row, open: bool, selected: bool)
         egui::WidgetInfo::selected(egui::Role::Button, true, selected, &row.label)
     });
     let line = rect.top() + (HEADER - ROW) / 2.0;
-    ui.painter().hline(rect.x_range().shrink(10.0), line, egui::Stroke::new(1.0, theme::LINE));
+    ui.painter().hline(rect.x_range().shrink(10.0), line, egui::Stroke::new(1.0, theme::colors().line));
     theme::row_background(ui, area.shrink2(vec2(4.0, 1.0)), selected, response.hovered());
     let y = area.center().y;
     theme::arrow(ui.painter(), pos2(rect.left() + 16.0, y), open);

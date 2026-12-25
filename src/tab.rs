@@ -682,7 +682,7 @@ impl Tab {
         self.move_to(next, extend);
     }
 
-    fn cursor_row(&self) -> Option<usize> {
+    pub fn cursor_row(&self) -> Option<usize> {
         let cursor = self.cursor?;
         self.order.iter().position(|&id| id == cursor)
     }

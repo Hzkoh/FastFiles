@@ -18,13 +18,14 @@ use crate::menu::{Ability, Command};
 use crate::network::{Device, Group, Network};
 use crate::pages::{self, Page, QuickAccess};
 use crate::places::{self, Kind, Place, Probe, Status};
-use crate::settings::Store;
+use crate::preview::{Preview, Wish};
+use crate::settings::{Saved, Store};
 use crate::shell::{self, Chosen, Progress, Shared, Sharing};
 use crate::sidebar::{self, Sidebar, Source};
 use crate::tab::{self, Defaults, Login, Look, Tab, folder_label};
 use crate::thumbs::Thumbs;
 use crate::views::{self, Around, format_count};
-use crate::window::{self, Shortcut};
+use crate::window::{self, Placement, Shortcut};
 use crate::{clipboard, devices, icons, search, theme, toolbar, winfs};
 
 /// Results of background work, sent to the UI thread.
@@ -50,6 +51,8 @@ pub enum Msg {
     Copied { count: usize, cut: Option<Vec<String>>, number: u32 },
     /// A file operation is over. `rename`: let the user name the result.
     Finished { result: Result<Outcome, String>, rename: bool },
+    /// The settings as another window may have saved them.
+    Settings(Box<Saved>),
     /// Something outside may have changed this folder.
     Changed(PathBuf),
     /// Files were dragged into this window, or inside it.
@@ -90,6 +93,8 @@ impl Env {
 pub enum Action {
     Navigate(PathBuf),
     NewTab(PathBuf),
+    /// A second window of FastFiles.
+    NewWindow(PathBuf),
     SelectTab(usize),
     CloseTab(usize),
     Open(ItemId),
@@ -111,6 +116,8 @@ pub enum Action {
     DragOut,
     SearchSubfolders,
     ClearSearch,
+    /// Show the selected item large.
+    Preview,
     SaveSettings,
     OpenWeb(String),
     SignIn(PathBuf),
@@ -126,6 +133,8 @@ pub struct Options {
     pub window: isize,
     /// Without folders in `paths`: open the window and the tabs of the last run.
     pub restore: bool,
+    /// Where the window goes, if it was opened from another one.
+    pub at: Option<Placement>,
     /// Never change the settings file, for the benchmark.
     pub read_only: bool,
 }
@@ -141,6 +150,8 @@ pub struct FastFiles {
     pub(crate) network: Network,
     media: Vec<Device>,
     window: isize,
+    /// See `Options::at`.
+    at: Option<Placement>,
     focused: bool,
     looked: Instant,
     /// Mouse and key events for the next frame.
@@ -158,6 +169,8 @@ pub struct FastFiles {
     pub(crate) undo: Vec<Undo>,
     /// File operations that are still running.
     pub(crate) jobs: usize,
+    /// The selected item, large in front of everything.
+    pub(crate) preview: Option<Preview>,
     /// Asking whether to delete for good.
     pub(crate) confirm: Option<Confirm>,
     /// There are files on the clipboard.
@@ -170,6 +183,9 @@ pub struct FastFiles {
     favorites: HashSet<String>,
     /// Turned off in tests, so they never start other programs.
     pub(crate) launch_files: bool,
+    /// What Ctrl+N would have opened in a test.
+    #[cfg(test)]
+    pub(crate) new_windows: Vec<PathBuf>,
 }
 
 /// The question before something is deleted without the Recycle Bin.
@@ -210,6 +226,7 @@ impl FastFiles {
             std::thread::spawn(move || folders.send(Msg::KnownFolders(places::known_folders())));
         }
         icons::set_yellow_folders(ctx, settings.data.yellow_folders);
+        theme::set_black(ctx, settings.data.black);
         let mut thumbs = Thumbs::new(ctx);
         thumbs.app_icons = settings.data.app_icons;
         let mut app = Self {
@@ -222,6 +239,7 @@ impl FastFiles {
             network: Network::default(),
             media: Vec::new(),
             window: options.window,
+            at: options.at,
             focused: true,
             looked: Instant::now(),
             later: Vec::new(),
@@ -233,6 +251,7 @@ impl FastFiles {
             focus_address: false,
             undo: Vec::new(),
             jobs: 0,
+            preview: None,
             confirm: None,
             can_paste: options.live_places && clipboard::has_files(),
             sharing: None,
@@ -240,6 +259,8 @@ impl FastFiles {
             cut: Default::default(),
             favorites,
             launch_files: true,
+            #[cfg(test)]
+            new_windows: Vec::new(),
             env,
         };
         for path in options.paths {
@@ -260,7 +281,8 @@ impl FastFiles {
     /// Puts the window back where it was in the last run. Its own title bar must be
     /// in place already, because that changes the size.
     pub fn place_window(&self) {
-        if let Some(place) = self.settings.data.window.filter(|_| self.remember_tabs) {
+        let last = self.settings.data.window.filter(|_| self.remember_tabs);
+        if let Some(place) = self.at.or_else(|| last.map(|last| window::uncovered(self.window, last))) {
             window::place(self.window, place);
             if place.maximized {
                 self.env.ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
@@ -306,7 +328,9 @@ impl FastFiles {
                 data.active_tab = self.active;
                 changed = true;
             }
-            let place = window::placement(self.window);
+            // Full screen is not a place to come back to.
+            let full = self.preview.as_ref().is_some_and(|p| p.full_screen);
+            let place = window::placement(self.window).filter(|_| !full);
             if place.is_some() && place != data.window {
                 data.window = place;
                 changed = true;
@@ -483,6 +507,7 @@ impl FastFiles {
                 }
                 Msg::Finished { result, rename } => self.finished(result, rename),
                 Msg::Changed(dir) => self.changed(&[dir], &[], false),
+                Msg::Settings(saved) => self.use_settings(&saved),
                 Msg::Dropped(Dropped { files, to, copy, done }) => {
                     let job = if copy { Job::Copy { files, to } } else { Job::Move { files, to } };
                     self.run_then(job, false, move || drop(done));
@@ -757,6 +782,7 @@ impl FastFiles {
         match action {
             Action::Navigate(path) => self.tab().navigate(path, &env),
             Action::NewTab(path) => self.add_tab(path),
+            Action::NewWindow(path) => self.new_window(&path),
             Action::SelectTab(index) => self.select_tab(index),
             Action::CloseTab(index) => {
                 if self.tabs.len() > 1 {
@@ -823,6 +849,7 @@ impl FastFiles {
                 self.tab().params.filter.clear();
                 self.tab().update_view(&env);
             }
+            Action::Preview => self.open_preview(),
             Action::SaveSettings => self.settings.save(),
             Action::SignIn(path) => self.sign_in(path),
             Action::OpenWeb(address) => {
@@ -840,6 +867,47 @@ impl FastFiles {
             self.address = None;
             self.reveal();
         }
+    }
+
+    /// Each window is a program of its own, so that one can never slow down the other.
+    fn new_window(&mut self, path: &Path) {
+        #[cfg(test)]
+        self.new_windows.push(path.to_path_buf());
+        // It starts with the newest settings.
+        self.settings.save();
+        let at = window::beside(self.window).and_then(|at| serde_json::to_string(&at).ok());
+        let settings = self.settings.file().map(Path::to_path_buf);
+        let path = path.to_path_buf();
+        self.outside("New window", move || {
+            let program = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut command = std::process::Command::new(program);
+            if let Some(settings) = settings {
+                command.arg("--settings").arg(settings);
+            }
+            if let Some(at) = at {
+                command.arg("--window").arg(at);
+            }
+            command.arg(path).spawn().map(drop).map_err(|e| e.to_string())
+        });
+    }
+
+    /// Another window may have changed the pins, the colors and so on.
+    fn use_settings(&mut self, saved: &Saved) {
+        if !self.settings.adopt(saved) {
+            return;
+        }
+        let data = &self.settings.data;
+        self.favorites = data.favorites.iter().map(|p| winfs::path_key(p)).collect();
+        self.env.change_defaults(|d| {
+            d.looks = [data.folders, data.downloads, data.gallery, data.home];
+            d.favorites = data.favorites.clone();
+            d.show_hidden = data.show_hidden;
+            d.sequences = data.sequences;
+        });
+        icons::set_yellow_folders(&self.env.ctx, data.yellow_folders);
+        theme::set_black(&self.env.ctx, data.black);
+        self.thumbs.app_icons = data.app_icons;
+        self.sidebar.rebuild(data);
     }
 
     fn open(&mut self, id: ItemId) {
@@ -883,28 +951,32 @@ impl FastFiles {
         let mut actions = Vec::new();
         self.keyboard(ui.ctx(), &mut actions);
         self.look_again(ui.ctx());
-        drag::begin_frame(ui.ctx(), self.confirm.is_none());
+        drag::begin_frame(ui.ctx(), self.confirm.is_none() && self.preview.is_none());
+        if self.preview.is_some() && self.draw_preview(ui, &mut actions) {
+            self.finish_frame(ui, actions);
+            return;
+        }
 
         let can = self.ability();
         let bar = |color| Frame::new().fill(color);
         Panel::top("title bar")
-            .frame(bar(theme::TITLE))
+            .frame(bar(theme::colors().title))
             .exact_size(toolbar::TITLE_BAR)
             .show_separator_line(false)
             .show(ui, |ui| self.title_bar(ui, &mut actions));
         Panel::top("address row")
-            .frame(bar(theme::PANEL))
+            .frame(bar(theme::colors().panel))
             .exact_size(52.0)
             .show_separator_line(false)
             .show(ui, |ui| self.address_row(ui, &mut actions));
         Panel::top("command row")
-            .frame(bar(theme::PANEL))
+            .frame(bar(theme::colors().panel))
             .exact_size(44.0)
             .show(ui, |ui| self.command_row(ui, can, &mut actions));
         Panel::bottom("status")
-            .frame(bar(theme::SIDE).inner_margin(Margin::symmetric(14, 5)))
+            .frame(bar(theme::colors().side).inner_margin(Margin::symmetric(14, 5)))
             .show(ui, |ui| self.status(ui));
-        let side = bar(theme::SIDE);
+        let side = bar(theme::colors().side);
         if self.settings.data.sidebar {
             let width = self.settings.data.sidebar_width.clamp(140.0, 600.0);
             let panel = Panel::left("sidebar").frame(side).default_size(width).size_range(140.0..=600.0);
@@ -932,16 +1004,130 @@ impl FastFiles {
                 views::details(ui, &self.tabs[self.active], &mut self.thumbs);
             });
         }
-        egui::CentralPanel::default().frame(Frame::new().fill(theme::BACKGROUND)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(theme::colors().background)).show(ui, |ui| {
             self.contents(ui, can, &mut actions);
         });
-        self.ask_forever(ui.ctx());
+        self.finish_frame(ui, actions);
+    }
 
+    fn finish_frame(&mut self, ui: &Ui, actions: Vec<Action>) {
+        self.ask_forever(ui.ctx());
         self.thumbs.end_frame();
         for action in actions {
             self.act(action);
         }
         self.remember();
+    }
+
+    fn open_preview(&mut self) {
+        let tab = self.tab();
+        if tab.cursor_row().is_none_or(|row| !tab.is_selected(tab.order[row])) {
+            match tab.selected().first() {
+                Some(&id) => tab.cursor = Some(id),
+                None => tab.move_by(0, false),
+            }
+        }
+        if tab.cursor_row().is_some() && Page::of_cards(&tab.path).is_none() && tab.error.is_none() {
+            self.preview = Some(Preview::new());
+        }
+    }
+
+    fn close_preview(&mut self) {
+        if self.preview.take().is_some_and(|p| p.full_screen) {
+            self.env.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.env.ctx.request_repaint();
+    }
+
+    fn full_screen(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.full_screen = !preview.full_screen;
+            self.env.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(preview.full_screen));
+        }
+    }
+
+    /// Returns false if there is nothing to show any more.
+    fn draw_preview(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+        let tab = &self.tabs[self.active];
+        let Some((row, id)) = tab.cursor_row().map(|row| (row, tab.order[row])) else {
+            // While a folder loads again, its files are gone for a moment.
+            if !tab.loading && !tab.view_pending() {
+                self.close_preview();
+            }
+            return self.preview.is_some();
+        };
+        let Some(preview) = &mut self.preview else { return false };
+        let full = preview.full_screen;
+        // As large as the screen, so that full screen is sharp as well.
+        let ctx = ui.ctx().clone();
+        let monitor = ctx.input(|i| i.viewport().monitor_size).map_or(0.0, |size| size.max_elem());
+        let side = (monitor.max(ui.max_rect().size().max_elem()) * ctx.pixels_per_point()) as u32;
+        let place = (row + 1, tab.order.len());
+        preview.show_item(&ctx, &tab.folder, id, side.clamp(1280, 4096));
+        if full {
+            window::set_title_bar(window::TitleBar::default());
+        } else {
+            Panel::top("title bar")
+                .frame(Frame::new().fill(theme::colors().title))
+                .exact_size(toolbar::TITLE_BAR)
+                .show_separator_line(false)
+                .show(ui, |ui| self.title_bar(ui, actions));
+        }
+        let mut fps = self.settings.data.fps;
+        let frame = Frame::new().fill(egui::Color32::BLACK);
+        let shown = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let (tab, preview) = (&self.tabs[self.active], self.preview.as_mut()?);
+            Some(preview.show(ui, &tab.folder, id, place, &mut self.thumbs, &mut fps))
+        });
+        if fps != self.settings.data.fps {
+            self.settings.data.fps = fps;
+            self.settings.save_later();
+        }
+        match shown.inner {
+            Some(Wish::Close) => self.close_preview(),
+            Some(Wish::FullScreen) => self.full_screen(),
+            _ => {}
+        }
+        true
+    }
+
+    /// The keys while the preview is open.
+    fn preview_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let pressed = |key: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if pressed(Key::Space) || pressed(Key::Escape) {
+            return self.close_preview();
+        }
+        if pressed(Key::F11) || pressed(Key::F) {
+            self.full_screen();
+        }
+        for (key, by) in [
+            (Key::ArrowLeft, -1),
+            (Key::ArrowUp, -1),
+            (Key::ArrowRight, 1),
+            (Key::ArrowDown, 1),
+            (Key::Home, isize::MIN + 1),
+            (Key::End, isize::MAX),
+        ] {
+            if pressed(key) {
+                self.tab().move_by(by, false);
+            }
+        }
+        if let Some(preview) = &mut self.preview {
+            for (key, by) in [(Key::Comma, -1), (Key::Period, 1)] {
+                if pressed(key) {
+                    preview.step(by);
+                }
+            }
+            if pressed(Key::P) {
+                preview.toggle_play();
+            }
+        }
+        if pressed(Key::Enter)
+            && let Some(id) = self.tab().cursor
+        {
+            self.close_preview();
+            actions.push(Action::Open(id));
+        }
     }
 
     fn selected_device(&self, page: Page) -> Option<(&Device, bool)> {
@@ -967,6 +1153,10 @@ impl FastFiles {
             self.sidebar.ask(Source::ThisPc, &self.env);
         }
         let env = self.env.clone();
+        if returned {
+            let env = env.clone();
+            self.settings.look(move |saved| env.send(Msg::Settings(Box::new(saved))));
+        }
         let tab = self.tab();
         // Other programs may have changed the files in the meantime.
         let page = Page::of(&tab.path);
@@ -999,7 +1189,7 @@ impl FastFiles {
                 ui.spacing_mut().button_padding = vec2(16.0, 8.0);
                 let delete = RichText::new("Delete permanently").color(egui::Color32::WHITE);
                 let delete = ui.add(egui::Button::new(delete).fill(theme::CLOSE).corner_radius(6.0));
-                let cancel = ui.add(egui::Button::new("Cancel").fill(theme::RAISED).corner_radius(6.0));
+                let cancel = ui.add(egui::Button::new("Cancel").fill(theme::colors().raised).corner_radius(6.0));
                 if ui.memory(|m| m.focused().is_none()) {
                     // So that Enter does not delete.
                     cancel.request_focus();
@@ -1195,9 +1385,12 @@ impl FastFiles {
         let typing = ctx.text_edit_focused();
         // While a question is open, nothing else reacts to keys.
         let asking = self.confirm.is_some();
-        window::set_typing(typing || asking);
+        window::set_typing(typing || asking || self.preview.is_some());
         if asking {
             return;
+        }
+        if self.preview.is_some() {
+            return self.preview_keys(ctx, actions);
         }
         let menu_open = egui::Popup::is_any_open(ctx);
         let pressed = |modifiers: Modifiers, key: Key| {
@@ -1206,6 +1399,10 @@ impl FastFiles {
 
         if pressed(Modifiers::CTRL, Key::T) {
             actions.push(Action::NewTab(home()));
+        }
+        // Ctrl+Shift+N makes a folder.
+        if !ctx.input(|i| i.modifiers.shift) && pressed(Modifiers::CTRL, Key::N) {
+            actions.push(Action::NewWindow(self.tab().path.clone()));
         }
         if pressed(Modifiers::CTRL, Key::W) {
             actions.push(Action::CloseTab(self.active));
@@ -1300,6 +1497,10 @@ impl FastFiles {
                 tab.move_by(delta, extend);
             }
         }
+        if pressed(Modifiers::NONE, Key::Space) {
+            self.open_preview();
+            return;
+        }
         if pressed(Modifiers::NONE, Key::Backspace) {
             actions.push(Action::Back);
         }
@@ -1326,10 +1527,10 @@ fn search_bar(ui: &mut Ui, tab: &Tab, actions: &mut Vec<Action>) {
     if tab.search.is_none() && !tab.can_search() {
         return;
     }
-    let frame = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(14, 5));
+    let frame = Frame::new().fill(theme::colors().panel).inner_margin(Margin::symmetric(14, 5));
     Panel::top("search bar").frame(frame).show(ui, |ui| {
         ui.horizontal(|ui| {
-            let button = |text| egui::Button::new(text).fill(theme::RAISED).corner_radius(6.0);
+            let button = |text| egui::Button::new(text).fill(theme::colors().raised).corner_radius(6.0);
             let Some(search) = &tab.search else {
                 ui.label(RichText::new("Showing matches in this folder only").color(theme::WEAK));
                 if ui.add(button("Search subfolders")).on_hover_text("Enter").clicked() {

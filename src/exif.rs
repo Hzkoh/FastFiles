@@ -11,7 +11,7 @@ use eframe::egui::ColorImage;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageFormat, ImageReader};
 
-use crate::{dates, thumbs, winfs};
+use crate::{dates, winfs};
 
 /// RAW files from which a preview can be taken.
 pub fn is_raw(ext_lower: &str) -> bool {
@@ -376,7 +376,7 @@ pub fn taken(path: &Path) -> Option<u64> {
 }
 
 /// The picture that the camera made of a RAW file.
-pub fn preview(path: &Path) -> Option<ColorImage> {
+pub fn preview(path: &Path, wanted: u32) -> Option<ColorImage> {
     let (mut file, length) = open(path)?;
     let mut found = read(&mut file, length);
     found.pictures.retain(|&(at, size)| size > 100 && size <= MAX_JPEG && at < length);
@@ -391,18 +391,17 @@ pub fn preview(path: &Path) -> Option<ColorImage> {
         if best.as_ref().is_none_or(|(known, _)| side > *known) {
             best = Some((side, bytes));
         }
-        if side >= thumbs::MAX_SIDE {
+        if side >= wanted {
             break;
         }
     }
     let image = image::load_from_memory_with_format(&best?.1, ImageFormat::Jpeg).ok()?;
     let turn = found.orientation.and_then(|n| Orientation::from_exif(n as u8));
-    Some(finish(image, turn.unwrap_or(Orientation::NoTransforms)))
+    Some(finish(image, turn.unwrap_or(Orientation::NoTransforms), wanted))
 }
 
-/// Makes a picture small enough for a thumbnail, and the right way up.
-pub fn finish(mut image: DynamicImage, turn: Orientation) -> ColorImage {
-    let side = thumbs::MAX_SIDE;
+/// Makes a picture at most this large, and turns it the right way up.
+pub fn finish(mut image: DynamicImage, turn: Orientation, side: u32) -> ColorImage {
     if image.width() > side || image.height() > side {
         image = image.thumbnail(side, side);
     }
@@ -573,7 +572,7 @@ mod tests {
         {
             let path = dir.join(name);
             std::fs::write(&path, &bytes).unwrap();
-            let image = preview(&path).unwrap_or_else(|| panic!("no preview in {name}"));
+            let image = preview(&path, 256).unwrap_or_else(|| panic!("no preview in {name}"));
             let size = if turned { [171, 256] } else { [256, 171] };
             assert_eq!(image.resolution().map(|n| n as i32 / 2), size.map(|n| n / 2), "{name}");
             // Turned to the right, the left side is on top.
@@ -582,7 +581,7 @@ mod tests {
             // Damaged anywhere, it may have no preview, but it must not crash.
             for cut in [0, 5, 11, 60, 99, 300, bytes.len() / 2] {
                 std::fs::write(&path, &bytes[..cut.min(bytes.len())]).unwrap();
-                let _ = (preview(&path), taken(&path));
+                let _ = (preview(&path, 256), taken(&path));
             }
             for at in (0..bytes.len().min(400)).step_by(3) {
                 let mut broken = bytes.clone();

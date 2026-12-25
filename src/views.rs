@@ -246,7 +246,7 @@ pub fn list(ui: &mut Ui, tab: &mut Tab, thumbs: &mut Thumbs, around: Around, act
 fn tile_background(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
     let (fill, line) = match (selected, hovered) {
         (true, _) => (theme::SELECTED, Stroke::new(1.0, theme::OUTLINE)),
-        (_, true) => (theme::HOVER, Stroke::NONE),
+        (_, true) => (theme::colors().hover, Stroke::NONE),
         _ => return,
     };
     ui.painter().rect(rect, 10.0, fill, line, egui::StrokeKind::Inside);
@@ -257,7 +257,7 @@ fn rename_box(ui: &mut Ui, rect: Rect, tab: &mut Tab, actions: &mut Vec<Action>)
     let Some(rename) = &mut tab.rename else { return };
     let id = Id::unique("rename");
     let line = if rename.problem.is_some() { theme::RED } else { theme::OUTLINE };
-    ui.painter().rect(rect, 4.0, theme::FIELD, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 4.0, theme::colors().field, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     let edit = egui::TextEdit::singleline(&mut rename.text)
         .id(id)
         .font(FontId::proportional(13.5))
@@ -280,7 +280,7 @@ fn rename_box(ui: &mut Ui, rect: Rect, tab: &mut Tab, actions: &mut Vec<Action>)
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, id));
         let galley = painter.layout_no_wrap(problem.into(), FontId::proportional(12.5), theme::TEXT);
         let area = Rect::from_min_size(rect.left_bottom() + vec2(0.0, 4.0), galley.size() + vec2(16.0, 10.0));
-        painter.rect(area, 6.0, theme::MENU, Stroke::new(1.0, theme::RED), egui::StrokeKind::Inside);
+        painter.rect(area, 6.0, theme::colors().menu, Stroke::new(1.0, theme::RED), egui::StrokeKind::Inside);
         painter.galley(area.min + vec2(8.0, 5.0), galley, theme::TEXT);
     }
     if !response.lost_focus() {
@@ -381,7 +381,7 @@ fn header(ui: &mut Ui, tab: &Tab, columns: &Columns, actions: &mut Vec<Action>) 
         let at = pos2(left + PAD, rect.center().y);
         ui.painter().text(at, Align2::LEFT_CENTER, "Folder", FontId::proportional(12.5), theme::WEAK);
     }
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::colors().line));
 }
 
 fn list_row(
@@ -450,7 +450,7 @@ fn icon_of(folder: &Folder, id: ItemId) -> Option<IconOf> {
 }
 
 /// The icon of Windows, or that of FastFiles until it is there or if there is none.
-fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
+pub fn icon(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
     let entry = folder.entry(id);
     let opacity = if entry.is_hidden() || faint { 0.5 } else { 1.0 };
     if thumbs.app_icons
@@ -490,14 +490,18 @@ fn wants_thumbnail(entry: &Entry, app_icons: bool) -> bool {
         && !(app_icons && entry.ext() == "ico")
 }
 
+/// The thumbnail, if there is one and it is ready.
+pub fn thumbnail(folder: &Folder, id: ItemId, thumbs: &mut Thumbs) -> Option<egui::TextureHandle> {
+    let file = folder.thumbnail_file(id);
+    let key = wants_thumbnail(file, thumbs.app_icons).then(|| Key::Picture(folder.path_of(file), file.modified));
+    thumbs.get(key?)
+}
+
 /// The thumbnail, or an icon until it is ready. It sits on the bottom edge, next
 /// to the name below it, however wide or tall the image is.
 fn picture(ui: &Ui, rect: Rect, folder: &Folder, id: ItemId, thumbs: &mut Thumbs, faint: bool) {
     let file = folder.thumbnail_file(id);
-    let texture = wants_thumbnail(file, thumbs.app_icons)
-        .then(|| thumbs.get(Key::Picture(folder.path_of(file), file.modified)))
-        .flatten();
-    let Some(texture) = texture else {
+    let Some(texture) = thumbnail(folder, id, thumbs) else {
         let side = rect.width().min(rect.height());
         // The drawings have some empty space at the bottom themselves.
         let center = pos2(rect.center().x, rect.bottom() - side * 0.44);
@@ -604,7 +608,7 @@ impl Lines {
                 egui::WidgetInfo::selected(egui::Role::CheckBox, true, group.open, &group.title)
             });
             if response.hovered() {
-                ui.painter().rect_filled(rect, 6.0, theme::HOVER);
+                ui.painter().rect_filled(rect, 6.0, theme::colors().hover);
             }
             let y = rect.center().y;
             let arrow = if group.open { Glyph::ChevronDown } else { Glyph::ChevronRight };
