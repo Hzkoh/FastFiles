@@ -67,6 +67,7 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
 | Up / Down in the preview | Previous / next file |
 | P in the preview | Play or pause a sequence |
 | Mouse wheel, + / - in the preview | Zoom. 0 shows all, 1 is the real size, double-click switches |
+| Right-click or Ctrl+C in the preview | Copy the photo, to paste it as a file or as a picture |
 | R in the preview | Rotate, only on the screen |
 | Enter in the preview | Open in the default program |
 | Ctrl+L | Type a path |

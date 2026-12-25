@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use crate::folder::{Folder, ItemId};
 use crate::glyphs::{self, Glyph};
+use crate::menu::{self, Command};
 use crate::places::Com;
 use crate::thumbs::{self, Thumbs};
 use crate::{icons, theme, views, winfs};
@@ -25,6 +26,8 @@ const FRAME_SIDE: u32 = 1920;
 const LARGEST_SIDE: u32 = 16_384;
 /// This much of a text file is shown.
 const TEXT_BYTES: u64 = 64 << 10;
+/// Name of the area that shows the picture.
+const PICTURE: &str = "picture";
 pub const SPEEDS: [u32; 6] = [12, 24, 25, 30, 50, 60];
 
 enum Loaded {
@@ -305,7 +308,7 @@ impl Preview {
         self.real = 1.0 / fit;
 
         // Below the buttons, which are drawn later.
-        let response = ui.interact(area, Id::unique("picture"), Sense::click_and_drag());
+        let response = ui.interact(area, Id::unique(PICTURE), Sense::click_and_drag());
         let pointer = ctx.input(|i| i.pointer.latest_pos()).filter(|_| response.contains_pointer());
         if let Some(pointer) = pointer {
             let wheel = ctx.input(|i| i.smooth_scroll_delta.y / 240.0 + i.zoom_delta().ln());
@@ -319,7 +322,7 @@ impl Preview {
                 self.zoom_to(zoom, pointer - area.center());
             }
         }
-        if response.dragged() {
+        if response.dragged_by(egui::PointerButton::Primary) {
             self.look.offset += response.drag_delta();
         }
         let drawn = full * fit * self.look.zoom;
@@ -389,6 +392,16 @@ impl Preview {
             ctx.request_repaint();
         }
         &detail.ready
+    }
+
+    /// The file on the screen: for a sequence, this one frame. Also whether it is only
+    /// online. `None` for a folder and for a missing frame.
+    pub fn file(&self) -> Option<(&Path, bool)> {
+        self.frames.get(self.at)?.as_ref().map(|frame| (frame.path.as_path(), frame.online))
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.loaded.get(&0), Some(Loaded::Text(_)))
     }
 
     /// The photo of several that is shown now.
@@ -522,6 +535,7 @@ impl Preview {
         if self.detail.as_ref().is_some_and(|detail| detail.at != self.at) {
             self.detail = None;
         }
+        let mut wish = Wish::Nothing;
         let mut facts = Vec::new();
         let missing = self.frames.get(self.at).is_some_and(Option::is_none);
         let has_picture = self.draw_picture(ui, area, missing);
@@ -566,7 +580,12 @@ impl Preview {
         }
         let (now, all) = if self.photos { (self.at + 1, self.frames.len()) } else { place };
         facts.push(format!("{} of {}", views::format_count(now), views::format_count(all)));
-        let mut wish = Wish::Nothing;
+        if !self.is_text() {
+            // The same area that zooms and moves the picture.
+            let response = ui.interact(area, Id::unique(PICTURE), Sense::click_and_drag());
+            let can = self.file().is_some();
+            response.context_menu(|ui| wish = for_file(ui, can));
+        }
         if self.is_sequence() {
             self.controls(ui, timeline, fps);
         }
@@ -585,6 +604,9 @@ impl Preview {
         }
         if button(ui, "Open in another program", Glyph::Open, "Open in the default program (Enter)") {
             wish = Wish::Open;
+        }
+        if self.file().is_some() && button(ui, "Copy", Glyph::Copy, "Copy (Ctrl+C), to paste it somewhere else") {
+            wish = Wish::Do(Command::Copy);
         }
         if has_picture {
             if button(ui, "Rotate", Glyph::Rotate, "Rotate (R). Only here, the file stays as it is.") {
@@ -684,8 +706,31 @@ pub enum Wish {
     FullScreen,
     /// In the default program.
     Open,
+    /// For the file on the screen: Copy, CopyPath, OpenWith or Properties.
+    Do(Command),
     /// To the next (1) or previous (-1) picture.
     Go(isize),
+}
+
+/// The right-click menu.
+fn for_file(ui: &mut Ui, can: bool) -> Wish {
+    menu::prepare(ui);
+    let mut wish = Wish::Nothing;
+    let command = |ui: &mut Ui, what: Command, wish: &mut Wish| {
+        if menu::item(ui, Some(what.glyph()), what.label(), what.keys(), can).clicked() {
+            *wish = Wish::Do(what);
+        }
+    };
+    command(ui, Command::Copy, &mut wish);
+    command(ui, Command::CopyPath, &mut wish);
+    menu::divider(ui);
+    if menu::item(ui, Some(Glyph::Open), "Open in default program", "Enter", true).clicked() {
+        wish = Wish::Open;
+    }
+    command(ui, Command::OpenWith, &mut wish);
+    menu::divider(ui);
+    command(ui, Command::Properties, &mut wish);
+    wish
 }
 
 fn tool(ui: &Ui, rect: Rect, label: &str, glyph: Glyph) -> egui::Response {

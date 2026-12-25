@@ -1581,6 +1581,58 @@ fn photos_open_in_the_viewer() {
 }
 
 #[test]
+fn copy_in_the_viewer() {
+    let dir = photo_folder("viewer-copy");
+    for n in 1..=4 {
+        image::RgbImage::from_pixel(30, 20, image::Rgb([200, 60, n])).save(dir.0.join(format!("IMG_{n:04}.jpg"))).unwrap();
+    }
+    let mut ui = Ui::new(&dir.0);
+    ui.click("IMG_0001-0004.jpg", 2);
+    ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(0));
+    ui.type_text(">");
+    ui.wait_for(|app| app.preview.as_ref().unwrap().state().1 == Some(1));
+    // Only the photo on the screen, not all four.
+    ui.frame(vec![Event::Copy]);
+    assert_eq!(ui.app.copied, [dir.0.join("IMG_0002.jpg")]);
+
+    let right_click = |ui: &mut Ui| {
+        let pos = pos2(640.0, 380.0);
+        ui.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+            ui.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+        ui.settle();
+    };
+    ui.type_text(">");
+    right_click(&mut ui);
+    assert!(ui.has("Copy path") && ui.has("Properties"));
+    // Esc closes only the menu.
+    ui.key(Modifiers::NONE, Key::Escape);
+    assert!(!ui.has("Copy path") && ui.app.preview.is_some());
+    right_click(&mut ui);
+    let copy = ui.nodes.iter().filter(|(label, _)| label == "Copy").min_by(|a, b| a.1.top().total_cmp(&b.1.top())).unwrap().1;
+    ui.click_at(copy.center(), 1);
+    assert_eq!(ui.app.copied, [dir.0.join("IMG_0003.jpg")]);
+    assert!(!ui.has("Copy path") && ui.app.preview.is_some());
+    // The button at the bottom.
+    ui.type_text(">");
+    ui.click("Copy", 1);
+    assert_eq!(ui.app.copied, [dir.0.join("IMG_0004.jpg")]);
+
+    // Pictures without a preview can be copied as well, but in a text Ctrl+C is for
+    // the words.
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.click("red.txt", 1);
+    ui.key(Modifiers::NONE, Key::Space);
+    ui.wait_for(|app| app.preview.as_ref().unwrap().is_text());
+    ui.frame(vec![Event::Copy]);
+    assert_eq!(ui.app.copied, [dir.0.join("IMG_0004.jpg")]);
+    ui.click("Copy", 1);
+    assert_eq!(ui.app.copied, [dir.0.join("red.txt")]);
+}
+
+#[test]
 fn starts_with_a_photo() {
     let dir = photo_folder("start");
     for n in 1..=4 {

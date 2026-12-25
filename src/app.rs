@@ -191,6 +191,9 @@ pub struct FastFiles {
     /// What Ctrl+N would have opened in a test.
     #[cfg(test)]
     pub(crate) new_windows: Vec<PathBuf>,
+    /// What would be on the clipboard.
+    #[cfg(test)]
+    pub(crate) copied: Vec<PathBuf>,
 }
 
 /// The question before something is deleted without the Recycle Bin.
@@ -268,6 +271,8 @@ impl FastFiles {
             launch_files: true,
             #[cfg(test)]
             new_windows: Vec::new(),
+            #[cfg(test)]
+            copied: Vec::new(),
             env,
         };
         for path in options.paths {
@@ -761,12 +766,18 @@ impl FastFiles {
 
     fn copy(&mut self, cut: bool) {
         let paths = self.selected_files();
-        if paths.is_empty() || !self.launch_files {
-            return;
-        }
         let tab = self.tab();
         // Copying must not download a file that is only in the cloud.
         let cloud_only = tab.selected().iter().any(|&id| tab.folder.entry(id).is_cloud_only());
+        self.copy_files(paths, cut, cloud_only);
+    }
+
+    fn copy_files(&mut self, paths: Vec<PathBuf>, cut: bool, cloud_only: bool) {
+        #[cfg(test)]
+        self.copied.clone_from(&paths);
+        if paths.is_empty() || !self.launch_files {
+            return;
+        }
         let env = self.env.clone();
         std::thread::spawn(move || {
             let result = clipboard::put_files(&paths, cut, cloud_only);
@@ -1147,6 +1158,7 @@ impl FastFiles {
             let (tab, preview) = (&self.tabs[self.active], self.preview.as_mut()?);
             Some(preview.show(ui, &tab.folder, id, place, &mut self.thumbs, &mut fps))
         });
+        self.show_notice(&ctx);
         if fps != self.settings.data.fps {
             self.settings.data.fps = fps;
             self.settings.save_later();
@@ -1156,13 +1168,44 @@ impl FastFiles {
             Some(Wish::FullScreen) => self.full_screen(),
             Some(Wish::Go(by)) => self.go(by),
             Some(Wish::Open) => self.open_elsewhere(actions),
+            Some(Wish::Do(command)) => self.do_with_shown(command),
             _ => {}
         }
         true
     }
 
+    /// The status bar is not visible in the preview.
+    fn show_notice(&mut self, ctx: &egui::Context) {
+        const SHOWN: Duration = Duration::from_secs(3);
+        let Some((text, since)) = self.notice.as_ref().filter(|(text, _)| !text.is_empty()) else { return };
+        let Some(left) = SHOWN.checked_sub(since.elapsed()) else { return };
+        let area = egui::Area::new(Id::unique("preview notice")).order(egui::Order::Foreground);
+        area.interactable(false).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -100.0)).show(ctx, |ui| {
+            let frame = Frame::new().fill(theme::PURPLE).corner_radius(8.0).inner_margin(Margin::symmetric(16, 9));
+            frame.show(ui, |ui| ui.label(RichText::new(text).size(15.0).color(egui::Color32::WHITE)));
+        });
+        ctx.request_repaint_after(left);
+    }
+
     /// The keys while the preview is open.
     fn preview_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        // The right-click menu has the keys, such as Esc.
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        for (modifiers, key, command) in [
+            (Modifiers::CTRL | Modifiers::SHIFT, Key::C, Command::CopyPath),
+            (Modifiers::ALT, Key::Enter, Command::Properties),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(modifiers, key)) {
+                return self.do_with_shown(command);
+            }
+        }
+        // In a text, Ctrl+C copies the words that are selected.
+        let text = self.preview.as_ref().is_some_and(Preview::is_text);
+        if !text && ctx.input(|i| i.events.contains(&Event::Copy)) {
+            self.do_with_shown(Command::Copy);
+        }
         let pressed = |key: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         if pressed(Key::Space) || pressed(Key::Escape) {
             return self.close_preview();
@@ -1216,6 +1259,22 @@ impl FastFiles {
         }
         if pressed(Key::Enter) {
             self.open_elsewhere(actions);
+        }
+    }
+
+    /// For the one file on the screen, even if it is part of a sequence.
+    fn do_with_shown(&mut self, command: Command) {
+        let Some((file, online)) = self.preview.as_ref().and_then(Preview::file) else { return };
+        let file = file.to_path_buf();
+        match command {
+            Command::Copy => self.copy_files(vec![file], false, online),
+            Command::CopyPath => {
+                self.env.ctx.copy_text(file.to_string_lossy().into_owned());
+                self.notice = Some(("Copied the path".into(), Instant::now()));
+            }
+            Command::OpenWith => self.outside("Open with", move || shell::open_with(0, &file)),
+            Command::Properties => self.outside("Properties", move || shell::properties(&[file])),
+            _ => {}
         }
     }
 
