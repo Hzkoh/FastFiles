@@ -736,6 +736,10 @@ impl FastFiles {
             theme::set_black(ui.ctx(), settings.black);
             save = true;
         }
+        if menu::check(ui, "Open photos in FastFiles", settings.open_photos).clicked() {
+            settings.open_photos = !settings.open_photos;
+            save = true;
+        }
         menu::divider(ui);
         for (label, app_icons) in [("App icons", true), ("FastFiles icons", false)] {
             if menu::check(ui, label, settings.app_icons == app_icons).clicked() {

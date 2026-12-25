@@ -89,6 +89,13 @@ pub fn is_supported(ext_lower: &str) -> bool {
         || matches!(ext_lower, "blend" | "psd" | "psb" | "dpx")
 }
 
+/// Pictures that the viewer of FastFiles opens. Not GIFs, because it does not move them.
+pub fn is_photo(ext_lower: &str) -> bool {
+    (can_decode(ext_lower) && !matches!(ext_lower, "gif" | "ico"))
+        || matches!(ext_lower, "heic" | "heif" | "avif" | "jfif" | "jxr" | "dpx")
+        || exif::is_raw(ext_lower)
+}
+
 /// Videos and image formats that Windows, or a program installed in it, can read.
 fn asks_windows(ext_lower: &str) -> bool {
     is_video_extension(ext_lower)

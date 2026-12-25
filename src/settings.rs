@@ -30,6 +30,8 @@ pub struct Settings {
     pub black: bool,
     /// The icons of Windows and its programs for files, not those of FastFiles.
     pub app_icons: bool,
+    /// Photos and image sequences open in FastFiles, not in their default program.
+    pub open_photos: bool,
     /// Whether the sidebar and the details pane are shown.
     pub sidebar: bool,
     pub details: bool,
@@ -63,6 +65,7 @@ impl Default for Settings {
             yellow_folders: false,
             black: false,
             app_icons: true,
+            open_photos: true,
             sidebar: true,
             details: true,
             favorites: Vec::new(),

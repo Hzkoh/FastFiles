@@ -80,6 +80,7 @@ fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
 }
 
 /// fastfiles [folder…]            one tab per folder, also ::ThisPC and ::Network
+/// fastfiles <photo>              open its folder, with the photo in the viewer
 /// fastfiles --bench <folder>     measure loading and scrolling, print, and quit
 /// fastfiles --settings <file> …  use another settings file, for trying things out
 /// fastfiles --dx12 …             draw with DirectX 12 instead of OpenGL

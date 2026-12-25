@@ -16,6 +16,8 @@ A fast file explorer for Windows, written in Rust with [egui](https://github.com
 - Real app icons, thumbnails for images and videos, and previews of `.blend`, Photoshop (PSD),
   DPX and camera RAW files
 - **Image sequences:** `frame_0001-0291.png` is shown as one item, with a list of missing frames
+- **Photo viewer:** double-click a photo to see it large. Zoom with the mouse wheel, move,
+  rotate and go to the next one. Zoomed in, you see every pixel.
 - **Quick preview:** press Space to see a photo, a video's picture or a text file large.
   Sequences play, with a timeline that shows the missing frames. Numbered phone and camera
   photos are shown one by one.
@@ -58,12 +60,15 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
 | --- | --- |
 | Any letter | Filter. Words can be in any order, `*.png` works, Esc clears |
 | Enter in the search box | Search in all subfolders |
-| Enter, double-click | Open the folder, or the file in its default program |
+| Enter, double-click | Open the folder, the photo in the viewer, or the file in its default program |
 | Alt+Left / Right / Up | Back / forward / parent folder (Backspace also goes back) |
 | Space | Preview. F11 fills the screen, Space or Esc closes |
 | Left / Right, or < / > in the preview | Previous / next picture, or frame of a sequence |
 | Up / Down in the preview | Previous / next file |
 | P in the preview | Play or pause a sequence |
+| Mouse wheel, + / - in the preview | Zoom. 0 shows all, 1 is the real size, double-click switches |
+| R in the preview | Rotate, only on the screen |
+| Enter in the preview | Open in the default program |
 | Ctrl+L | Type a path |
 | Ctrl+N | New window |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | New / close / next tab |
@@ -84,6 +89,10 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
 - If a network folder needs a login, the normal Windows login window opens. FastFiles never
   sees the password.
 - Three or more numbered images become a sequence. The "Sequences" button turns this off.
+- View > Open photos in FastFiles turns the photo viewer off, so that double-click opens the
+  default program again.
+- `fastfiles.exe photo.jpg` opens a photo in the viewer, so you can also choose FastFiles
+  under "Open with" in Windows.
 - View > FastFiles icons switches from app icons to the built-in ones.
 
 ## Known problems
@@ -93,7 +102,9 @@ tabs and favorites, and the dates of your photos. Uninstalling does not remove i
   The Gallery uses the date they were last changed instead. The same goes for photos that do
   not say when they were taken.
 - Search looks at file names, not inside files.
-- The preview shows one picture of a video, and does not play it.
+- The preview shows one picture of a video, and does not play it. GIFs open in their default
+  program, because the viewer does not move them.
+- Rotating a photo is not saved.
 - Changes such as a new pin show up in other open windows once you switch to them.
 - Camera RAW previews were only tested with real files from Canon (CR3). Other cameras and DPX
   were only tested with small files made for the test.

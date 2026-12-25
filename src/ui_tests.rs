@@ -1488,6 +1488,128 @@ fn preview_goes_through_photos() {
     assert_eq!(ui.selected().as_deref(), Some("IMG_1234.jpg"));
 }
 
+fn photo_folder(name: &str) -> TempDir {
+    let dir = TempDir::new(name);
+    image::RgbImage::from_pixel(6000, 3000, image::Rgb([90, 60, 200])).save(dir.0.join("large.png")).unwrap();
+    image::RgbImage::from_pixel(100, 60, image::Rgb([20, 60, 200])).save(dir.0.join("little.png")).unwrap();
+    dir
+}
+
+#[test]
+fn photos_open_in_the_viewer() {
+    let dir = photo_folder("viewer");
+    let mut ui = Ui::new(&dir.0);
+    let view = |ui: &Ui| ui.app.preview.as_ref().unwrap().view();
+    let drawn = |app: &mut FastFiles| app.preview.as_ref().unwrap().state().1 == Some(0);
+    ui.click("large.png", 2);
+    ui.wait_for(drawn);
+    ui.frame(vec![]);
+    assert!(ui.has("Rotate") && ui.has("Zoom in"));
+    let (zoom, _, _, pieces) = view(&ui);
+    assert_eq!((zoom, pieces), (1.0, 0));
+
+    // The wheel zooms in on what is under the mouse, which loads all pixels.
+    let mouse = pos2(900.0, 300.0);
+    for _ in 0..8 {
+        let delta = vec2(0.0, 60.0);
+        let (unit, modifiers, phase) = (egui::MouseWheelUnit::Point, Modifiers::NONE, egui::TouchPhase::Move);
+        ui.frame(vec![Event::PointerMoved(mouse), Event::MouseWheel { unit, delta, modifiers, phase, source: egui::MouseWheelSource::Unknown }]);
+    }
+    for _ in 0..30 {
+        ui.frame(vec![]);
+    }
+    let (zoom, offset, ..) = view(&ui);
+    assert!(zoom > 2.0, "{zoom}");
+    assert!(offset.x < -100.0 && offset.y > 10.0, "{offset:?}");
+    // 6000 x 3000 in pieces of 2048.
+    ui.wait_for(|app| app.preview.as_ref().unwrap().view().3 == 6);
+
+    // Moving it, but not beyond its edge.
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let drag = |ui: &mut Ui, by: egui::Vec2| {
+        ui.frame(vec![Event::PointerMoved(mouse)]);
+        ui.frame(vec![button(mouse, true)]);
+        for step in 1..=4 {
+            ui.frame(vec![Event::PointerMoved(mouse + by * step as f32 / 4.0)]);
+        }
+        ui.frame(vec![button(mouse + by, false)]);
+        ui.frame(vec![]);
+    };
+    drag(&mut ui, vec2(-60.0, 0.0));
+    let moved = view(&ui).1;
+    assert!(moved.x < offset.x - 40.0, "{offset:?} {moved:?}");
+    for _ in 0..12 {
+        drag(&mut ui, vec2(-800.0, 0.0));
+    }
+    let edge = view(&ui).1;
+    drag(&mut ui, vec2(-800.0, 0.0));
+    assert_eq!(view(&ui).1, edge);
+
+    ui.type_text("r");
+    assert_eq!((view(&ui).0, view(&ui).2), (1.0, 1));
+    ui.type_text("1");
+    assert!(view(&ui).0 > 4.0);
+    ui.type_text("0");
+    assert_eq!(view(&ui).0, 1.0);
+    ui.click("Zoom in", 1);
+    ui.click("Zoom in", 1);
+    ui.click("Zoom out", 1);
+    assert!((view(&ui).0 - 1.25).abs() < 0.01);
+
+    // The next one starts as a whole. It is small, and has no more pixels to load.
+    ui.type_text(">");
+    assert_eq!(ui.selected().as_deref(), Some("little.png"));
+    ui.wait_for(drawn);
+    ui.frame(vec![]);
+    assert_eq!((view(&ui).0, view(&ui).2), (1.0, 0));
+    ui.type_text("+");
+    ui.frame(vec![]);
+    assert!(view(&ui).0 > 1.2 && view(&ui).3 == 0);
+
+    // Enter is for the other program, and does not come back here.
+    ui.key(Modifiers::NONE, Key::Enter);
+    assert!(ui.app.preview.is_none());
+    // A sequence opens here as well, but no text.
+    ui.click("frame_0001-0005.png", 2);
+    assert!(ui.app.preview.as_ref().unwrap().playing);
+    ui.key(Modifiers::NONE, Key::Escape);
+    ui.click("red.txt", 2);
+    assert!(ui.app.preview.is_none());
+    ui.app.settings.data.open_photos = false;
+    ui.click("little.png", 2);
+    assert!(ui.app.preview.is_none());
+}
+
+#[test]
+fn starts_with_a_photo() {
+    let dir = photo_folder("start");
+    for n in 1..=4 {
+        image::RgbImage::from_pixel(30, 20, image::Rgb([200, 60, n])).save(dir.0.join(format!("IMG_{n:04}.jpg"))).unwrap();
+    }
+    let start = |file: &str| {
+        Ui::with(Options {
+            paths: vec![dir.0.join(file)],
+            settings_file: Some(settings_file(&dir.0)),
+            live_places: false,
+            window: 0,
+            restore: true,
+            at: None,
+            read_only: false,
+        })
+    };
+    let mut ui = start("little.png");
+    assert_eq!((ui.path(), ui.selected().as_deref()), (dir.0.clone(), Some("little.png")));
+    assert!(ui.app.preview.is_some());
+    // One of several numbered photos.
+    let ui = start("IMG_0003.JPG");
+    let photo = ui.app.preview.as_ref().unwrap().photo().unwrap().to_path_buf();
+    assert_eq!(photo, dir.0.join("IMG_0003.jpg"));
+    // Deleted in the meantime.
+    let mut ui = start("gone.png");
+    assert!(ui.app.preview.is_none());
+    assert_eq!(ui.path(), dir.0);
+}
+
 #[test]
 fn preview_enter_opens() {
     let dir = TempDir::new("preview-open");

@@ -42,6 +42,7 @@ glyphs! {
     Details "details"
     Filter "filter"
     Forward "forward"
+    FullScreen "full_screen"
     Grid "grid"
     List "list"
     More "more"
@@ -56,6 +57,7 @@ glyphs! {
     Properties "properties"
     Refresh "refresh"
     Rename "rename"
+    Rotate "rotate"
     Search "search"
     Sequence "sequence"
     Settings "settings"
@@ -66,6 +68,8 @@ glyphs! {
     Terminal "terminal"
     Up "up"
     View "view"
+    ZoomIn "zoom_in"
+    ZoomOut "zoom_out"
 }
 
 type Images = Arc<Mutex<HashMap<(u32, u32), TextureHandle>>>;

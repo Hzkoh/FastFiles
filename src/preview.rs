@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, FontId, Id, ImageData, Pos2, Rect, RichText, ScrollArea, Sense, TextureHandle,
-    TextureOptions, Ui, pos2, vec2,
+    self, Align2, Color32, ColorImage, FontId, Id, ImageData, Mesh, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
+    TextureHandle, TextureId, TextureOptions, Ui, Vec2, epaint::Vertex, pos2, vec2,
 };
 
 use crate::folder::{Folder, ItemId};
@@ -21,6 +21,8 @@ use crate::{icons, theme, views, winfs};
 const BUDGET: usize = 512 << 20;
 /// Frames of a sequence are not decoded larger than this, so that they play.
 const FRAME_SIDE: u32 = 1920;
+/// Larger pictures are made smaller, even when zoomed in.
+const LARGEST_SIDE: u32 = 16_384;
 /// This much of a text file is shown.
 const TEXT_BYTES: u64 = 64 << 10;
 pub const SPEEDS: [u32; 6] = [12, 24, 25, 30, 50, 60];
@@ -58,7 +60,46 @@ struct Shown {
     size: u64,
 }
 
+/// A part of the picture: where it is in the picture, and in its image, from 0 to 1.
+struct Piece<T> {
+    place: Rect,
+    inside: Rect,
+    image: T,
+}
+
+/// The whole picture, once someone zooms into one that was made smaller. In pieces,
+/// so that no single frame has to send all of it to the graphics card.
+struct Detail {
+    at: usize,
+    found: Arc<Mutex<Option<Vec<Piece<ColorImage>>>>>,
+    waiting: Vec<Piece<ColorImage>>,
+    ready: Vec<Piece<TextureHandle>>,
+}
+
+/// How the picture is looked at. This never changes the file.
+#[derive(Clone, Copy)]
+struct Look {
+    /// 1 is as large as the window.
+    zoom: f32,
+    /// From the middle of the window to the middle of the picture.
+    offset: Vec2,
+    /// Quarter turns to the right.
+    turns: u8,
+}
+
+const WHOLE_LOOK: Look = Look { zoom: 1.0, offset: Vec2::ZERO, turns: 0 };
+
 pub struct Preview {
+    look: Look,
+    /// The photo that `look` belongs to.
+    look_at: usize,
+    detail: Option<Detail>,
+    /// Zoom at which one pixel of the picture is one pixel of the screen.
+    real: f32,
+    /// Width and height of the picture in the file.
+    full_size: Option<(u32, u32)>,
+    /// Start with this photo of a sequence.
+    pub start: Option<PathBuf>,
     shown: Option<Shown>,
     /// One for each frame. `None`: this frame is missing.
     frames: Arc<Vec<Option<Frame>>>,
@@ -90,6 +131,12 @@ impl Drop for Preview {
 impl Preview {
     pub fn new() -> Self {
         Self {
+            look: WHOLE_LOOK,
+            look_at: 0,
+            detail: None,
+            real: 1.0,
+            full_size: None,
+            start: None,
             shown: None,
             frames: Arc::default(),
             photos: false,
@@ -133,6 +180,7 @@ impl Preview {
         self.shared = Shared::default();
         self.loaded.clear();
         (self.bytes, self.in_texture) = (0, None);
+        (self.detail, self.full_size) = (None, None);
         (self.first, self.pad, self.frames) = match folder.sequence(id) {
             Some(sequence) => {
                 let found = &sequence.found;
@@ -168,7 +216,16 @@ impl Preview {
         if !same {
             self.playing = several && !self.photos;
             self.at = if self.photos && self.backwards { self.frames.len() - 1 } else { 0 };
+            self.look = WHOLE_LOOK;
         }
+        if let Some(start) = self.start.take().filter(|_| several) {
+            let wanted = winfs::path_key(&start);
+            let is_it = |frame: &Option<Frame>| frame.as_ref().is_some_and(|f| winfs::path_key(&f.path) == wanted);
+            if let Some(at) = self.frames.iter().position(is_it) {
+                (self.at, self.playing) = (at, false);
+            }
+        }
+        self.look_at = self.at;
         self.at = self.at.min(self.frames.len().saturating_sub(1));
         self.due = Instant::now();
         self.side = if several && !self.photos { side.min(FRAME_SIDE) } else { side };
@@ -195,6 +252,143 @@ impl Preview {
             self.at = to;
         }
         to.is_some()
+    }
+
+    /// Around the middle of the window.
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom_to(self.look.zoom * factor, Vec2::ZERO);
+    }
+
+    /// The point `fixed`, seen from the middle of the window, stays where it is.
+    fn zoom_to(&mut self, zoom: f32, fixed: Vec2) {
+        // Up to 16 pixels of the screen for each one of the picture.
+        let zoom = zoom.clamp(1.0, (self.real * 16.0).max(1.0));
+        self.look.offset = fixed + (self.look.offset - fixed) * (zoom / self.look.zoom);
+        self.look.zoom = zoom;
+    }
+
+    pub fn fit(&mut self) {
+        (self.look.zoom, self.look.offset) = (1.0, Vec2::ZERO);
+    }
+
+    pub fn real_size(&mut self) {
+        self.zoom_to(self.real, Vec2::ZERO);
+    }
+
+    pub fn rotate(&mut self) {
+        self.look = Look { turns: (self.look.turns + 1) % 4, ..WHOLE_LOOK };
+    }
+
+    #[cfg(test)]
+    pub fn view(&self) -> (f32, Vec2, u8, usize) {
+        let pieces = self.detail.as_ref().map_or(0, |detail| detail.ready.len());
+        (self.look.zoom, self.look.offset, self.look.turns, pieces)
+    }
+
+    /// Draws the picture and lets the mouse zoom and move it.
+    fn draw_picture(&mut self, ui: &mut Ui, area: Rect, missing: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        let Some(texture) = self.picture(&ctx) else { return false };
+        let (texture, size) = (texture.id(), texture.resolution_vec2());
+        if let Some(Loaded::Picture(_, full)) = self.loaded.get(&self.at) {
+            self.full_size = full.or(self.full_size);
+        }
+        // Phones store photos lying down, together with how to turn them.
+        let full = self.full_size.map(|(w, h)| vec2(w as f32, h as f32));
+        let full = full.map(|f| if (f.x > f.y) == (size.x > size.y) { f } else { vec2(f.y, f.x) });
+        let shrunk = full.map_or(size.max_elem() >= self.side as f32, |full| full.max_elem() > size.max_elem() + 1.0);
+        let full = full.unwrap_or(size) / ctx.pixels_per_point();
+        let turned = if self.look.turns % 2 == 1 { vec2(full.y, full.x) } else { full };
+        let fit = (area.width() / turned.x).min(area.height() / turned.y);
+        // Small pictures are not blown up.
+        let fit = if shrunk { fit } else { fit.min(1.0) };
+        self.real = 1.0 / fit;
+
+        // Below the buttons, which are drawn later.
+        let response = ui.interact(area, Id::unique("picture"), Sense::click_and_drag());
+        let pointer = ctx.input(|i| i.pointer.latest_pos()).filter(|_| response.contains_pointer());
+        if let Some(pointer) = pointer {
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y / 240.0 + i.zoom_delta().ln());
+            if wheel != 0.0 {
+                self.zoom_to(self.look.zoom * wheel.exp(), pointer - area.center());
+            }
+            if response.double_clicked() {
+                // Small ones have nothing more to show at their real size.
+                let close = if self.real > 1.05 { self.real } else { 2.0 };
+                let zoom = if self.look.zoom > 1.01 { 1.0 } else { close };
+                self.zoom_to(zoom, pointer - area.center());
+            }
+        }
+        if response.dragged() {
+            self.look.offset += response.drag_delta();
+        }
+        let drawn = full * fit * self.look.zoom;
+        let seen = turned * fit * self.look.zoom;
+        // No further than to the edge of the picture.
+        let room = ((seen - area.size()) / 2.0).max(Vec2::ZERO);
+        self.look.offset = self.look.offset.clamp(-room, room);
+        if room != Vec2::ZERO && response.hovered() {
+            let hand = if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+            ctx.set_cursor_icon(hand);
+        }
+
+        let middle = area.center() + self.look.offset;
+        let turns = self.look.turns;
+        let painter = ui.painter().with_clip_rect(area);
+        let paint = |texture: TextureId, place: Rect, inside: Rect| {
+            let mut mesh = Mesh::with_texture(texture);
+            let tint = if missing { Color32::from_gray(70) } else { Color32::WHITE };
+            let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+            for (at, uv) in corners(place).into_iter().zip(corners(inside)) {
+                let mut way = (at - pos2(0.5, 0.5)) * drawn;
+                for _ in 0..turns {
+                    way = vec2(-way.y, way.x);
+                }
+                mesh.vertices.push(Vertex { pos: middle + way, uv, color: tint });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(Shape::mesh(mesh));
+        };
+        paint(texture, icons::WHOLE, icons::WHOLE);
+
+        let larger = drawn.max_elem() * ctx.pixels_per_point() > size.max_elem() + 1.0;
+        if shrunk && larger && !self.playing {
+            for piece in self.sharp_pieces(&ctx) {
+                paint(piece.image.id(), piece.place, piece.inside);
+            }
+        }
+        true
+    }
+
+    /// The parts of the whole picture that are ready. Starts to load it if necessary.
+    fn sharp_pieces(&mut self, ctx: &egui::Context) -> &[Piece<TextureHandle>] {
+        if self.detail.as_ref().is_none_or(|detail| detail.at != self.at) {
+            let found = Arc::new(Mutex::new(None));
+            self.detail = Some(Detail { at: self.at, found: found.clone(), waiting: Vec::new(), ready: Vec::new() });
+            let file = self.frames[self.at].as_ref().filter(|frame| !frame.online).map(|frame| frame.path.clone());
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _com = Com::new();
+                let load = || Some(cut(&thumbs::picture(&file?, LARGEST_SIDE)?));
+                // A damaged file only means that it stays as it is.
+                let pieces = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).ok().flatten();
+                // Nobody waits for it any more if the next photo is shown.
+                *found.lock().unwrap() = pieces;
+                ctx.request_repaint();
+            });
+        }
+        let Some(detail) = &mut self.detail else { return &[] };
+        if let Some(pieces) = detail.found.lock().unwrap().take() {
+            detail.waiting = pieces;
+        }
+        // One in each frame.
+        if let Some(Piece { place, inside, image }) = detail.waiting.pop() {
+            let image = ctx.load_texture("sharp", image, TextureOptions::LINEAR);
+            detail.ready.push(Piece { place, inside, image });
+            ctx.request_repaint();
+        }
+        &detail.ready
     }
 
     /// The photo of several that is shown now.
@@ -321,17 +515,18 @@ impl Preview {
         let timeline = Rect::from_min_max(pos2(whole.left(), caption.top() - controls), pos2(whole.right(), caption.top()));
         let area = Rect::from_min_max(whole.min, pos2(whole.right(), timeline.top())).shrink2(vec2(0.0, 4.0));
 
-        let side = self.side as f32;
+        if self.photos && self.look_at != self.at {
+            self.look = WHOLE_LOOK;
+        }
+        self.look_at = self.at;
+        if self.detail.as_ref().is_some_and(|detail| detail.at != self.at) {
+            self.detail = None;
+        }
         let mut facts = Vec::new();
         let missing = self.frames.get(self.at).is_some_and(Option::is_none);
-        if let Some(texture) = self.picture(&ctx) {
-            let size = texture.resolution_vec2();
-            let real = size / ctx.pixels_per_point();
-            let fit = (area.width() / real.x).min(area.height() / real.y);
-            // Small pictures are not blown up. Large ones were already made smaller.
-            let scale = if size.max_elem() >= side { fit } else { fit.min(1.0) };
-            let tint = if missing { Color32::from_gray(70) } else { Color32::WHITE };
-            ui.painter().image(texture.id(), Rect::from_center_size(area.center(), real * scale), icons::WHOLE, tint);
+        let has_picture = self.draw_picture(ui, area, missing);
+        if has_picture {
+            // Drawn already.
         } else if let Some(Loaded::Text(text)) = self.loaded.get(&0) {
             let page = area.shrink2(vec2((area.width() * 0.08).min(80.0), 16.0));
             let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(page));
@@ -376,15 +571,32 @@ impl Preview {
             self.controls(ui, timeline, fps);
         }
         let mut right = caption.right() - 14.0;
-        for (label, glyph, tip, then) in [
-            ("Close preview", Glyph::Stop, "Close (Space)", Wish::Close),
-            ("Full screen", Glyph::Open, "Full screen (F11)", Wish::FullScreen),
-        ] {
-            let button = Rect::from_center_size(pos2(right - 15.0, caption.center().y), vec2(30.0, 28.0));
-            if tool(ui, button, label, glyph).on_hover_text(tip).clicked() {
-                wish = then;
+        let middle = caption.center().y;
+        let mut button = |ui: &Ui, label: &str, glyph: Glyph, tip: &str| {
+            let button = Rect::from_center_size(pos2(right - 15.0, middle), vec2(30.0, 28.0));
+            right = button.left() - 4.0;
+            tool(ui, button, label, glyph).on_hover_text(tip).clicked()
+        };
+        if button(ui, "Close preview", Glyph::Stop, "Close (Space)") {
+            wish = Wish::Close;
+        }
+        if button(ui, "Full screen", Glyph::FullScreen, "Full screen (F11)") {
+            wish = Wish::FullScreen;
+        }
+        if button(ui, "Open in another program", Glyph::Open, "Open in the default program (Enter)") {
+            wish = Wish::Open;
+        }
+        if has_picture {
+            if button(ui, "Rotate", Glyph::Rotate, "Rotate (R). Only here, the file stays as it is.") {
+                self.rotate();
             }
-            right = button.left() - 6.0;
+            if button(ui, "Zoom in", Glyph::ZoomIn, "Zoom in (+ or mouse wheel)") {
+                self.zoom_by(1.25);
+            }
+            if button(ui, "Zoom out", Glyph::ZoomOut, "Zoom out (- or mouse wheel)") {
+                self.zoom_by(0.8);
+            }
+            facts.push(format!("{:.0} %", self.look.zoom / self.real * 100.0));
         }
         let y = caption.center().y;
         let facts = facts.join("    ");
@@ -470,6 +682,8 @@ pub enum Wish {
     Nothing,
     Close,
     FullScreen,
+    /// In the default program.
+    Open,
     /// To the next (1) or previous (-1) picture.
     Go(isize),
 }
@@ -482,6 +696,32 @@ fn tool(ui: &Ui, rect: Rect, label: &str, glyph: Glyph) -> egui::Response {
     }
     glyphs::paint(ui, rect.center(), 18.0, glyph, glyphs::tint(true, response.hovered()));
     response
+}
+
+/// Cuts a picture into pieces that graphics cards can take quickly.
+fn cut(image: &ColorImage) -> Vec<Piece<ColorImage>> {
+    const SIDE: usize = 2048;
+    let (width, height) = (image.width(), image.height());
+    let mut pieces = Vec::new();
+    for top in (0..height).step_by(SIDE) {
+        for left in (0..width).step_by(SIDE) {
+            let (right, bottom) = ((left + SIDE).min(width), (top + SIDE).min(height));
+            // One more pixel on each side, so that no line shows between them.
+            let (x0, y0, x1, y1) = (left.saturating_sub(1), top.saturating_sub(1), (right + 1).min(width), (bottom + 1).min(height));
+            let rows = (y0..y1).flat_map(|y| &image.pixels()[y * width + x0..y * width + x1]).copied();
+            let size = [x1 - x0, y1 - y0];
+            let part = |x: usize, y: usize, of: [usize; 2]| pos2(x as f32 / of[0] as f32, y as f32 / of[1] as f32);
+            let all = [width, height];
+            pieces.push(Piece {
+                place: Rect::from_min_max(part(left, top, all), part(right, bottom, all)),
+                inside: Rect::from_min_max(part(left - x0, top - y0, size), part(right - x0, bottom - y0, size)),
+                image: ColorImage::new(size, rows.collect()),
+            });
+        }
+    }
+    // The last one is shown first.
+    pieces.reverse();
+    pieces
 }
 
 /// Neighbours for which `test` is true, as `from..to`.
@@ -539,7 +779,7 @@ fn worker(shared: &Shared, frames: &[Option<Frame>], side: u32, measure: bool, c
         };
         let file = frames[frame].as_ref().map(|frame| frame.path.as_path());
         // A damaged file must not take the thread down with it.
-        let load = || file.map_or(Loaded::Nothing, |file| load(file, side, measure));
+        let load = || file.map_or(Loaded::Nothing, |file| load(file, side, measure || frame == 0));
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).unwrap_or(Loaded::Nothing);
         let mut work = work.lock().unwrap();
         work.busy.remove(&frame);
@@ -605,6 +845,29 @@ mod tests {
         assert_eq!(names, [Some("3"), Some("4"), None, None, Some("7")]);
         assert_eq!(with_gaps(files(&["1", "01", "2"]), 1, 2, &[]).len(), 3);
         assert_eq!(runs(6, |i| i != 2 && i != 5), [(0, 2), (3, 5)]);
+    }
+
+    #[test]
+    fn pieces_fit_together() {
+        let (width, height) = (2500, 2049);
+        let color = |x: usize, y: usize| Color32::from_rgb((x % 251) as u8, (y % 241) as u8, (x / 251) as u8);
+        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| color(x, y))).collect();
+        let pieces = cut(&ColorImage::new([width, height], pixels));
+        assert_eq!(pieces.len(), 4);
+        let mut area = 0.0;
+        for Piece { place, inside, image } in &pieces {
+            area += place.area();
+            // The corner pixel is the same one in the piece and in the picture.
+            let x = (place.min.x * width as f32).round() as usize;
+            let y = (place.min.y * height as f32).round() as usize;
+            let (px, py) = (inside.min.x * image.width() as f32, inside.min.y * image.height() as f32);
+            let at = py.round() as usize * image.width() + px.round() as usize;
+            assert_eq!(image.pixels()[at], color(x, y));
+            let real = place.size() * vec2(width as f32, height as f32);
+            let own = inside.size() * vec2(image.width() as f32, image.height() as f32);
+            assert!((real - own).length() < 0.1);
+        }
+        assert!((area - 1.0).abs() < 1e-4);
     }
 
     #[test]

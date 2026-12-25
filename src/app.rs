@@ -23,7 +23,7 @@ use crate::settings::{Saved, Store};
 use crate::shell::{self, Chosen, Progress, Shared, Sharing};
 use crate::sidebar::{self, Sidebar, Source};
 use crate::tab::{self, Defaults, Login, Look, Tab, folder_label};
-use crate::thumbs::Thumbs;
+use crate::thumbs::{self, Thumbs};
 use crate::views::{self, Around, format_count};
 use crate::window::{self, Placement, Shortcut};
 use crate::{clipboard, devices, icons, search, theme, toolbar, winfs};
@@ -171,6 +171,11 @@ pub struct FastFiles {
     pub(crate) jobs: usize,
     /// The selected item, large in front of everything.
     pub(crate) preview: Option<Preview>,
+    /// The graphics driver frees large pictures only while more frames are drawn, so
+    /// this many still follow after the preview was closed.
+    frames_after: u8,
+    /// Show this photo as soon as the tab with this number has loaded.
+    open_photo: Option<(u64, PathBuf)>,
     /// Asking whether to delete for good.
     pub(crate) confirm: Option<Confirm>,
     /// There are files on the clipboard.
@@ -252,6 +257,8 @@ impl FastFiles {
             undo: Vec::new(),
             jobs: 0,
             preview: None,
+            frames_after: 0,
+            open_photo: None,
             confirm: None,
             can_paste: options.live_places && clipboard::has_files(),
             sharing: None,
@@ -264,7 +271,15 @@ impl FastFiles {
             env,
         };
         for path in options.paths {
-            app.add_tab(path);
+            // Going by the name, because asking the disk could take long.
+            let ext = path.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+            match path.parent().filter(|_| thumbs::is_photo(&ext)) {
+                Some(folder) => {
+                    app.open_photo = Some((app.next_tab, path.clone()));
+                    app.add_tab(folder.to_path_buf());
+                }
+                None => app.add_tab(path),
+            }
         }
         app.active = 0;
         if app.remember_tabs {
@@ -910,7 +925,50 @@ impl FastFiles {
         self.sidebar.rebuild(data);
     }
 
+    /// The photo that FastFiles was started with.
+    fn show_photo(&mut self) {
+        let Some((tab, _)) = &self.open_photo else { return };
+        let Some(index) = self.tabs.iter().position(|t| t.id == *tab) else {
+            self.open_photo = None;
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        if tab.loading || tab.view_pending() {
+            return;
+        }
+        let Some((_, photo)) = self.open_photo.take() else { return };
+        let wanted = photo.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let has = |id: &ItemId| tab.folder.frames(*id).iter().any(|entry| entry.name.to_lowercase() == wanted);
+        if let Some(id) = tab.order.iter().copied().find(has) {
+            tab.select_only(id);
+            tab.scroll_to_cursor = true;
+            self.active = index;
+            self.open_preview();
+            if let Some(preview) = &mut self.preview {
+                preview.start = Some(photo);
+            }
+        }
+    }
+
+    /// Whether the viewer opens this item, and not another program.
+    fn is_for_viewer(&self, id: ItemId) -> bool {
+        let folder = &self.tabs[self.active].folder;
+        let entry = folder.entry(id);
+        self.settings.data.open_photos
+            && !entry.is_dir()
+            && (thumbs::is_photo(entry.ext()) || folder.sequence(id).is_some())
+            // Opening one that is only online is meant to download it.
+            && !folder.frames(id).iter().any(|frame| frame.is_cloud_only())
+    }
+
     fn open(&mut self, id: ItemId) {
+        if self.is_for_viewer(id) {
+            self.tab().select_only(id);
+            self.open_preview();
+            if self.preview.is_some() {
+                return;
+            }
+        }
         let folder = &self.tab().folder;
         let path = folder.open_path(id);
         if folder.entry(id).is_dir() {
@@ -953,6 +1011,11 @@ impl FastFiles {
         self.receive();
         self.thumbs.begin_frame(ui.ctx());
         let mut actions = Vec::new();
+        if self.frames_after > 0 {
+            self.frames_after -= 1;
+            ui.ctx().request_repaint();
+        }
+        self.show_photo();
         self.keyboard(ui.ctx(), &mut actions);
         self.look_again(ui.ctx());
         drag::begin_frame(ui.ctx(), self.confirm.is_none() && self.preview.is_none());
@@ -1037,6 +1100,7 @@ impl FastFiles {
     }
 
     fn close_preview(&mut self) {
+        self.frames_after = 200;
         if self.preview.take().is_some_and(|p| p.full_screen) {
             self.env.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -1091,6 +1155,7 @@ impl FastFiles {
             Some(Wish::Close) => self.close_preview(),
             Some(Wish::FullScreen) => self.full_screen(),
             Some(Wish::Go(by)) => self.go(by),
+            Some(Wish::Open) => self.open_elsewhere(actions),
             _ => {}
         }
         true
@@ -1111,19 +1176,19 @@ impl FastFiles {
             }
         }
         // As text, because < and > are on other keys on each keyboard.
-        let typed = ctx.input(|i| {
+        let signs: Vec<String> = ctx.input(|i| {
             let signs = i.events.iter().filter_map(|e| match e {
-                egui::Event::Text(text) => match text.as_str() {
-                    "<" | "," => Some(-1),
-                    ">" | "." => Some(1),
-                    _ => None,
-                },
+                egui::Event::Text(text) => Some(text.clone()),
                 _ => None,
             });
-            signs.collect::<Vec<isize>>()
+            signs.collect()
         });
-        for by in typed {
-            self.go(by);
+        for text in &signs {
+            match text.as_str() {
+                "<" | "," => self.go(-1),
+                ">" | "." => self.go(1),
+                _ => {}
+            }
         }
         for (key, by) in
             [(Key::ArrowUp, -1), (Key::ArrowDown, 1), (Key::Home, isize::MIN + 1), (Key::End, isize::MAX)]
@@ -1137,14 +1202,35 @@ impl FastFiles {
         {
             preview.toggle_play();
         }
-        if pressed(Key::Enter)
-            && let Some(id) = self.tab().cursor
-        {
-            let photo = self.preview.as_ref().and_then(|p| p.photo()).map(Path::to_path_buf);
-            self.close_preview();
-            match photo {
-                Some(photo) => self.open_file(photo),
-                None => actions.push(Action::Open(id)),
+        if let Some(preview) = &mut self.preview {
+            for text in signs {
+                match text.as_str() {
+                    "+" | "=" => preview.zoom_by(1.25),
+                    "-" => preview.zoom_by(0.8),
+                    "0" => preview.fit(),
+                    "1" => preview.real_size(),
+                    "r" | "R" => preview.rotate(),
+                    _ => {}
+                }
+            }
+        }
+        if pressed(Key::Enter) {
+            self.open_elsewhere(actions);
+        }
+    }
+
+    /// Opens what the viewer shows in its default program.
+    fn open_elsewhere(&mut self, actions: &mut Vec<Action>) {
+        let Some(id) = self.tab().cursor else { return };
+        let photo = self.preview.as_ref().and_then(|p| p.photo()).map(Path::to_path_buf);
+        self.close_preview();
+        let folder = &self.tab().folder;
+        match photo {
+            _ if folder.entry(id).is_dir() => actions.push(Action::Open(id)),
+            Some(photo) => self.open_file(photo),
+            None => {
+                let file = folder.open_path(id);
+                self.open_file(file);
             }
         }
     }
